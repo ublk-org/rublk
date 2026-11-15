@@ -182,4 +182,66 @@ mod r#loop {
             assert!(cmp_status.success());
         });
     }
+
+    fn __test_ublk_loop_shmem_zc<F>(htlb: &HugetlbFile, extra: &[&str], f: F)
+    where
+        F: Fn(&UblkCtrl),
+    {
+        let tmp_file = tempfile::NamedTempFile::new().unwrap();
+        create_file_with_size(tmp_file.path(), 64 << 20).unwrap();
+        let file = tmp_file.path().to_string_lossy().to_string();
+        let htlb_path = htlb.path_str();
+
+        let mut cmd_line = [
+            "add",
+            "loop",
+            "-f",
+            &file,
+            "--shmem-zc",
+            "--htlb",
+            &htlb_path,
+        ]
+        .to_vec();
+        cmd_line.extend_from_slice(extra);
+        let ctrl = run_rublk_add_dev(cmd_line);
+        f(&ctrl);
+        run_rublk_del_dev(ctrl, false);
+    }
+
+    #[test]
+    fn test_ublk_loop_shmem_zc() {
+        if !support_ublk() || !support_shmem_zc() {
+            return;
+        }
+        let Some(htlb) = HugetlbFile::new(8) else {
+            return;
+        };
+        let tf = |ctrl: &UblkCtrl| {
+            shmem_zc_io_check(ctrl, &htlb, true);
+            shmem_zc_fio(ctrl, &htlb, true);
+        };
+        __test_ublk_loop_shmem_zc(&htlb, &[], tf);
+        __test_ublk_loop_shmem_zc(&htlb, &["-a"], tf);
+        __test_ublk_loop_shmem_zc(&htlb, &["-z"], tf);
+        __test_ublk_loop_shmem_zc(&htlb, &["-a", "-z"], tf);
+    }
+
+    /// The registration outlives the daemon: after `kill -9` and `recover`
+    /// the new daemon adopts the buffer under its old index, and IO from the
+    /// hugetlbfs file keeps working with the data written before.
+    #[test]
+    fn test_ublk_loop_shmem_zc_recover() {
+        if !support_ublk() || !support_shmem_zc() {
+            return;
+        }
+        let Some(htlb) = HugetlbFile::new(8) else {
+            return;
+        };
+        __test_ublk_loop_shmem_zc(&htlb, &["-a", "-r"], |ctrl| {
+            shmem_zc_io_check(ctrl, &htlb, true);
+            run_ublk_recover(ctrl);
+            shmem_zc_io_check(ctrl, &htlb, true);
+            shmem_zc_fio(ctrl, &htlb, true);
+        });
+    }
 }

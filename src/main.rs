@@ -26,6 +26,7 @@ mod null;
 #[cfg(feature = "vram")]
 mod opencl;
 mod qcow2;
+mod shmem;
 #[cfg(feature = "vram")]
 mod vram;
 mod zoned;

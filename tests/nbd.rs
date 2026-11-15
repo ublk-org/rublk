@@ -149,4 +149,26 @@ mod nbd {
             run_ublk_recover(ctrl);
         });
     }
+
+    #[test]
+    fn test_ublk_nbd_shmem_zc() {
+        if !support_ublk() || !support_shmem_zc() || !support_nbd() {
+            return;
+        }
+        let Some(htlb) = HugetlbFile::new(8) else {
+            return;
+        };
+        let htlb_path = htlb.path_str();
+        let tf = |ctrl: &UblkCtrl, _bs: u32, _size: usize| {
+            shmem_zc_io_check(ctrl, &htlb, true);
+            shmem_zc_fio(ctrl, &htlb, true);
+        };
+        __test_ublk_add_del_nbd(&["--shmem-zc", "--htlb", &htlb_path], false, tf);
+        __test_ublk_add_del_nbd(&["--shmem-zc", "--htlb", &htlb_path, "-z"], false, tf);
+        __test_ublk_add_del_nbd(
+            &["--shmem-zc", "--htlb", &htlb_path, "-z", "--send-zc"],
+            false,
+            tf,
+        );
+    }
 }
