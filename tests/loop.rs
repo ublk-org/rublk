@@ -44,6 +44,7 @@ mod r#loop {
 
         let tf = |ctrl: &UblkCtrl, bs: u32, _file_size: usize, _path: &str| {
             read_ublk_disk(ctrl);
+            write_ublk_disk_dsync(ctrl);
             check_block_size(ctrl, bs);
         };
 
@@ -67,9 +68,11 @@ mod r#loop {
             return;
         }
         __test_ublk_add_del_loop(4096, true, false, true, |ctrl, _bs, _file_size, _path| {
+            write_ublk_disk_dsync(ctrl);
             ext4_format_and_mount(ctrl);
         });
         __test_ublk_add_del_loop(4096, false, false, true, |ctrl, _bs, _file_size, _path| {
+            write_ublk_disk_dsync(ctrl);
             ext4_format_and_mount(ctrl);
         });
     }

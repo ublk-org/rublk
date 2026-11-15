@@ -1,17 +1,17 @@
 #[rustversion::before(1.75)]
 use async_trait::async_trait;
-use io_uring::{opcode, types};
 use libublk::ctrl::UblkCtrl;
 use libublk::helpers::IoBuf;
 use libublk::io::{BufDesc, UblkDev, UblkQueue};
-use libublk::uring_async::{ublk_run_ctrl_task, ublk_run_io_task, ublk_wake_task};
+use libublk::ops::{self, TgtFd};
 use libublk::UblkError;
+use libublk::UblkRuntime;
 use qcow2_rs::dev::{Qcow2Dev, Qcow2DevParams};
 use qcow2_rs::error::Qcow2Result;
 use qcow2_rs::ops::*;
 use qcow2_rs::utils::qcow2_alloc_dev_sync;
 use serde::{Deserialize, Serialize};
-use std::cell::UnsafeCell;
+use std::cell::{Cell, RefCell};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -42,24 +42,6 @@ struct Qcow2Tgt<T> {
     direct_io: i32,
 
     qdev: Qcow2Dev<T>,
-}
-
-std::thread_local! {
-    static MY_THREAD_QUEUE: UnsafeCell<*const ()> = const { UnsafeCell::new(std::ptr::null()) };
-}
-
-#[inline]
-fn set_thread_local_queue(q: *const ()) {
-    MY_THREAD_QUEUE.with(|cell| unsafe {
-        *cell.get() = q;
-    });
-}
-#[inline]
-fn get_thread_local_queue() -> *const UblkQueue<'static> {
-    MY_THREAD_QUEUE.with(|cell| unsafe {
-        let a = *cell.get();
-        a as *const UblkQueue
-    })
 }
 
 #[derive(Debug)]
@@ -98,18 +80,20 @@ impl UblkQcow2Io {
 #[rustversion::attr(before(1.75), async_trait(?Send))]
 impl Qcow2IoOps for UblkQcow2Io {
     async fn read_to(&self, offset: u64, buf: &mut [u8]) -> Qcow2Result<usize> {
-        let qp = get_thread_local_queue();
-        let q = unsafe { &*qp };
-        let fd = types::Fd(self.fd);
-        //let user_data = UblkIOCtx::build_user_data_async(tag as u16, op, seq);
-
         log::trace!("qcow2_read: offset {:x} len {}", offset, buf.len(),);
         loop {
-            let sqe = opcode::Read::new(fd, buf.as_mut_ptr(), buf.len() as u32)
-                .offset(offset)
-                .build();
-
-            let res = q.ublk_submit_sqe(sqe).await;
+            // SAFETY: `buf` outlives the await below
+            let res = match unsafe {
+                ops::read_at_raw(
+                    TgtFd::Raw(self.fd),
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    offset,
+                )
+            } {
+                Ok(op) => op.await,
+                Err(e) => e.errno(),
+            };
             if res >= 0 {
                 return Ok(res as usize);
             } else if res == -libc::EAGAIN {
@@ -121,17 +105,15 @@ impl Qcow2IoOps for UblkQcow2Io {
     }
 
     async fn write_from(&self, offset: u64, buf: &[u8]) -> Qcow2Result<()> {
-        let qp = get_thread_local_queue();
-        let q = unsafe { &*qp };
-        let fd = types::Fd(self.fd);
-        //let user_data = UblkIOCtx::build_user_data_async(tag as u16, op, seq);
-
         log::trace!("qcow2_write: offset {:x} len {}", offset, buf.len(),);
         loop {
-            let sqe = opcode::Write::new(fd, buf.as_ptr(), buf.len() as u32)
-                .offset(offset)
-                .build();
-            let res = q.ublk_submit_sqe(sqe).await;
+            // SAFETY: `buf` outlives the await below
+            let res = match unsafe {
+                ops::write_at_raw(TgtFd::Raw(self.fd), buf.as_ptr(), buf.len() as u32, offset)
+            } {
+                Ok(op) => op.await,
+                Err(e) => e.errno(),
+            };
             if res >= 0 {
                 return Ok(());
             } else if res == -libc::EAGAIN {
@@ -144,9 +126,6 @@ impl Qcow2IoOps for UblkQcow2Io {
     }
 
     async fn fallocate(&self, offset: u64, len: usize, flags: u32) -> Qcow2Result<()> {
-        let qp = get_thread_local_queue();
-        let q = unsafe { &*qp };
-        let fd = types::Fd(self.fd);
         let mode = if (flags & Qcow2OpsFlags::FALLOCATE_ZERO_RAGE) != 0 {
             0x10 //ZERO_RANGE include/uapi/linux/falloc.h
         } else {
@@ -155,11 +134,10 @@ impl Qcow2IoOps for UblkQcow2Io {
 
         log::trace!("qcow2 discard: offset {:x} len {}", offset, len);
         loop {
-            let sqe = opcode::Fallocate::new(fd, len as u64)
-                .offset(offset)
-                .mode(mode)
-                .build();
-            let res = q.ublk_submit_sqe(sqe).await;
+            let res = match ops::fallocate(TgtFd::Raw(self.fd), mode, offset, len as u64) {
+                Ok(op) => op.await,
+                Err(e) => e.errno(),
+            };
             if res >= 0 {
                 return Ok(());
             } else if res == -libc::EAGAIN {
@@ -172,16 +150,12 @@ impl Qcow2IoOps for UblkQcow2Io {
     }
 
     async fn fsync(&self, offset: u64, len: usize, _flags: u32) -> Qcow2Result<()> {
-        let qp = get_thread_local_queue();
-        let q = unsafe { &*qp };
-        let fd = types::Fd(self.fd);
-
         log::trace!("qcow2 fsync: offset {:x} len {}", offset, len,);
         loop {
-            let sqe = opcode::SyncFileRange::new(fd, len as u32)
-                .offset(offset)
-                .build();
-            let res = q.ublk_submit_sqe(sqe).await;
+            let res = match ops::sync_file_range(TgtFd::Raw(self.fd), offset, len as u32, 0) {
+                Ok(op) => op.await,
+                Err(e) => e.errno(),
+            };
             if res >= 0 {
                 return Ok(());
             } else if res == -libc::EAGAIN {
@@ -195,7 +169,7 @@ impl Qcow2IoOps for UblkQcow2Io {
 }
 
 async fn qcow2_handle_io_cmd_async<T: Qcow2IoOps>(
-    q: &UblkQueue<'_>,
+    q: &UblkQueue,
     qdev: &Qcow2Dev<T>,
     tag: u16,
     buf: &mut [u8],
@@ -232,8 +206,8 @@ fn qcow2_init_tgt<T: Qcow2IoOps>(
     opt: Option<Qcow2Args>,
     size: u64,
 ) -> Result<(), UblkError> {
-    log::info!("qcow2: init_tgt {}", dev.dev_info.dev_id);
-    let info = dev.dev_info;
+    log::info!("qcow2: init_tgt {}", dev.dev_info().dev_id);
+    let info = *dev.dev_info();
 
     let depth = info.queue_depth;
     let tgt = &mut dev.tgt;
@@ -277,17 +251,17 @@ fn qcow2_init_tgt<T: Qcow2IoOps>(
 
 async fn ublk_qcow2_io_fn<T: Qcow2IoOps>(
     tgt: &Qcow2Tgt<T>,
-    q: &UblkQueue<'_>,
+    q: &UblkQueue,
     tag: u16,
 ) -> Result<(), UblkError> {
     let qdev_q = &tgt.qdev;
-    let mut buf = IoBuf::<u8>::new(q.dev.dev_info.max_io_buf_bytes as usize);
+    let mut buf = IoBuf::<u8>::new(q.dev().dev_info().max_io_buf_bytes as usize);
     let _buf_addr = buf.as_mut_ptr();
 
     log::debug!("qcow2: io task {} stated", tag);
 
     // Submit initial prep command
-    q.submit_io_prep_cmd(tag, BufDesc::Slice(buf.as_slice()), 0, Some(&buf))
+    q.submit_io_prep_cmd(tag, BufDesc::Slice(buf.as_slice()))
         .await?;
     loop {
         let res = qcow2_handle_io_cmd_async(q, qdev_q, tag, &mut buf).await;
@@ -296,101 +270,154 @@ async fn ublk_qcow2_io_fn<T: Qcow2IoOps>(
     }
 }
 
-/// Start device in async IO task, in which both control and io rings
-/// are driven in current context
-fn ublk_qcow2_start<'a, T: Qcow2IoOps + 'a>(
-    exe: &smol::LocalExecutor<'a>,
-    ctrl_rc: &Rc<UblkCtrl>,
-    dev_arc: &Rc<UblkDev>,
-    tgt_rc: &Rc<Qcow2Tgt<T>>,
-    q: &UblkQueue,
-) -> Result<i32, UblkError> {
-    let ctrl_clone = ctrl_rc.clone();
-    let dev_clone = dev_arc.clone();
+/// What the single queue's io tasks share: the device start, done once,
+/// and the teardown, done by the last io task out.
+struct QcowQueue {
+    ctrl: Arc<UblkCtrl>,
+    comm: Arc<crate::DevIdComm>,
+    /// Prepares the qcow2 image, then hands the start to `start_thread`
+    start_task: RefCell<Option<libublk::tokio::task::JoinHandle<()>>>,
+    /// Starts the device; joined by the last io task out
+    start_thread: RefCell<Option<std::thread::JoinHandle<Result<(), UblkError>>>>,
+    /// Why the device could not be started
+    start_err: RefCell<Option<UblkError>>,
+    flush_task: RefCell<Option<libublk::tokio::task::JoinHandle<()>>>,
+    /// io tasks still running
+    live_tasks: Cell<u16>,
+}
 
-    // Prepare qcow2 for handling IO
-    let tgt = tgt_rc.clone();
-    let task = exe.spawn(async move { tgt.qdev.qcow2_prep_io().await.unwrap() });
-    ublk_run_io_task(exe, &task, q, 1)?;
+/// Start the device, on a thread of its own: start_dev() waits for every
+/// buffer registration on a condvar, and the io tasks register them on
+/// the queue thread, so there it would deadlock the single thread the
+/// queue runs on. run_target() starts its devices the same way, from the
+/// thread that spawned the queue threads.
+fn qcow2_start_dev(ctrl: &UblkCtrl, dev: &UblkDev, tid: i32) -> Result<(), UblkError> {
+    // control commands go through the calling thread's control ring
+    libublk::ublk_init_ctrl_task_ring(|ring| {
+        if ring.is_none() {
+            let r = io_uring::IoUring::<io_uring::squeue::Entry128>::builder()
+                .build(16)
+                .map_err(UblkError::IOError)?;
+            *ring = Some(r);
+        }
+        Ok(())
+    })?;
 
     //setup single cpu affinity
-    if dev_clone
-        .flags
+    if dev
+        .flags()
         .intersects(libublk::UblkFlags::UBLK_DEV_F_SINGLE_CPU_AFFINITY)
     {
-        ctrl_clone.set_queue_single_affinity(0, None)?;
+        ctrl.set_queue_single_affinity(0, None)?;
     }
-
-    // Start device in one dedicated io task
-    let task = exe.spawn(async move {
-        let r = ctrl_clone.configure_queue(&dev_clone, 0, unsafe { libc::gettid() });
-        if r.is_err() {
-            r
-        } else {
-            ctrl_clone.start_dev_async(&dev_clone).await
-        }
-    });
-    ublk_run_ctrl_task(exe, q, &task)?;
-    smol::block_on(exe.run(task))
+    ctrl.configure_queue(dev, 0, tid)?;
+    ctrl.start_dev(dev)
 }
 
-fn ublk_qcow2_shutdown<'a, T: Qcow2IoOps + 'a>(
-    exe: &smol::LocalExecutor<'a>,
-    tgt_rc: &Rc<Qcow2Tgt<T>>,
-    q: &UblkQueue,
-) -> Result<(), UblkError> {
-    // flushing meta final time
-    let tgt = tgt_rc.clone();
-    let task = exe.spawn(async move {
-        tgt.qdev.flush_meta().await.unwrap();
-    });
-
-    ublk_run_io_task(exe, &task, q, 0)?;
-    Ok(())
-}
-
-async fn ublk_qcow2_flush_meta<T: Qcow2IoOps>(tgt: &Qcow2Tgt<T>, q: &UblkQueue<'_>) {
-    // delay 50ms to flush meta
-    let ts = types::Timespec::new().nsec(50000000);
-    let timeout_e = opcode::Timeout::new(&ts).build();
-
-    log::debug!("ublk_qcow2_flush_meta: wait for flushing meta");
-    q.ublk_submit_sqe(timeout_e).await;
-    tgt.qdev.flush_meta().await.unwrap();
-}
-
-fn ublk_qcow2_drive_exec<'a, T: Qcow2IoOps + 'a>(
-    exe: &smol::LocalExecutor<'a>,
-    tgt_rc: &Rc<Qcow2Tgt<T>>,
-    q_rc: &Rc<UblkQueue<'a>>,
+/// Prepare the qcow2 image, start the device and keep the metadata
+/// flushed; runs as a task beside the io tasks.
+async fn qcow2_start<T: Qcow2IoOps + 'static>(
+    dev: &Arc<UblkDev>,
+    tgt: &Rc<Qcow2Tgt<T>>,
+    shared: &Rc<QcowQueue>,
 ) {
-    let tgt = tgt_rc.clone();
-    let q = q_rc.clone();
-    let mut flush_task = exe.spawn(async move {
-        ublk_qcow2_flush_meta(&tgt, &q).await;
-    });
+    // Prepare qcow2 for handling IO, before the device can see any
+    tgt.qdev.qcow2_prep_io().await.unwrap();
 
-    while exe.try_tick() {}
-    let q = q_rc.clone();
-    loop {
-        if q.flush_and_wake_io_tasks(|data, cqe, _| ublk_wake_task(data, cqe), 1)
-            .is_err()
-        {
-            break;
+    // Flush qcow2 meta with a 50ms delay, matching the old executor's
+    // delayed flush task
+    let flush_tgt = tgt.clone();
+    let flush_task = libublk::tokio::task::spawn_local(async move {
+        loop {
+            match libublk::ops::sleep(std::time::Duration::from_millis(50)) {
+                Ok(op) => {
+                    if op.await.is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+            if flush_tgt.qdev.need_flush_meta() {
+                flush_tgt.qdev.flush_meta().await.unwrap();
+            }
         }
-        while exe.try_tick() {}
-        if tgt_rc.qdev.need_flush_meta() && flush_task.is_finished() {
-            let tgt = tgt_rc.clone();
-            let q = q_rc.clone();
-            flush_task = exe.spawn(async move {
-                ublk_qcow2_flush_meta(&tgt, &q).await;
-            });
-            exe.try_tick();
+    });
+    *shared.flush_task.borrow_mut() = Some(flush_task);
+
+    let (ctrl, comm, dev) = (shared.ctrl.clone(), shared.comm.clone(), dev.clone());
+    let tid = unsafe { libc::gettid() };
+    let thread = std::thread::Builder::new()
+        .name("qcow2_start".to_string())
+        .spawn(move || {
+            let res = qcow2_start_dev(&ctrl, &dev, tid);
+            match &res {
+                Ok(()) => {
+                    log::info!("qcow2: device started");
+                    // Tell parent we are up
+                    comm.send_dev_id(ctrl.dev_info().dev_id).unwrap();
+                }
+                Err(e) => {
+                    log::error!("qcow2: failed to start device: {e}");
+                    // Cancel outstanding UBLK_IO_FETCH_REQ commands, so the
+                    // io tasks exit, before UblkQueue::drop() unregisters
+                    // the fixed file.
+                    if let Err(stop_err) = ctrl.stop_dev() {
+                        log::error!("qcow2: STOP_DEV failed during startup cleanup: {stop_err}");
+                    }
+                }
+            }
+            res
+        });
+    match thread {
+        Ok(handle) => *shared.start_thread.borrow_mut() = Some(handle),
+        Err(e) => {
+            log::error!("qcow2: failed to start the device start thread: {e}");
+            *shared.start_err.borrow_mut() = Some(UblkError::IOError(e));
+            if let Err(stop_err) = shared.ctrl.stop_dev() {
+                log::error!("qcow2: STOP_DEV failed during startup cleanup: {stop_err}");
+            }
         }
     }
+}
 
-    ublk_run_io_task(exe, &flush_task, q_rc, 0).unwrap();
-    smol::block_on(exe.run(flush_task));
+/// Every io task passes here on its way out; the last one collects the
+/// start and flushes the metadata a final time.
+async fn qcow2_io_task_exit<T: Qcow2IoOps>(tgt: &Qcow2Tgt<T>, shared: &QcowQueue) {
+    let live = shared.live_tasks.get() - 1;
+    shared.live_tasks.set(live);
+    if live != 0 {
+        return;
+    }
+    log::info!("qcow2: queue is down");
+    let flush_task = shared.flush_task.borrow_mut().take();
+    if let Some(task) = flush_task {
+        task.abort();
+    }
+    // The start is over by now: the io tasks only exit once the device
+    // was started and stopped, or once their registration failed and the
+    // start thread stopped the device for it.
+    let start_thread = shared.start_thread.borrow_mut().take();
+    let started = match start_thread.map(|t| t.join()) {
+        Some(Ok(Ok(()))) => true,
+        Some(Ok(Err(e))) => {
+            *shared.start_err.borrow_mut() = Some(e);
+            false
+        }
+        Some(Err(_)) => {
+            log::error!("qcow2: the device start thread panicked");
+            *shared.start_err.borrow_mut() = Some(UblkError::OtherError(-libc::EIO));
+            false
+        }
+        None => false,
+    };
+    if started {
+        // flushing meta final time
+        tgt.qdev.flush_meta().await.unwrap();
+    }
+    let start_task = shared.start_task.borrow_mut().take();
+    if let Some(task) = start_task {
+        let _ = task.await;
+    }
 }
 
 pub(crate) fn ublk_add_qcow2(
@@ -398,8 +425,7 @@ pub(crate) fn ublk_add_qcow2(
     opt: Option<Qcow2Args>,
     comm_arc: &Arc<crate::DevIdComm>,
 ) -> anyhow::Result<i32> {
-    let dev_id = ctrl_in.dev_info().dev_id;
-    let ctrl = Rc::new(ctrl_in);
+    let ctrl = Arc::new(ctrl_in);
 
     if (ctrl.dev_info().flags & (libublk::sys::UBLK_F_USER_COPY as u64)) != 0 {
         return Err(anyhow::anyhow!("qcow2 doesn't support USER_COPY yet"));
@@ -439,57 +465,53 @@ pub(crate) fn ublk_add_qcow2(
 
     let tgt_clone = tgt_rc.clone();
     let tgt_init = move |dev: &mut UblkDev| qcow2_init_tgt(dev, &tgt_clone, opt, dev_size);
-    let dev_rc = Rc::new(UblkDev::new(ctrl.get_name(), tgt_init, &ctrl).unwrap());
+    let dev_rc = Arc::new(UblkDev::new(ctrl.get_name(), tgt_init, &ctrl).unwrap());
 
-    let this_dev = dev_rc.clone();
-    let q_rc = Rc::new(UblkQueue::new(0, &this_dev).unwrap());
-    let q = q_rc.clone();
-    let qp = &*q as *const UblkQueue;
-    set_thread_local_queue(qp as *const ());
+    // The device is deleted when `ctrl` is dropped, so it lives in this
+    // frame until the queue is done.
+    let shared = Rc::new(QcowQueue {
+        ctrl,
+        comm: comm_arc.clone(),
+        start_task: RefCell::new(None),
+        start_thread: RefCell::new(None),
+        start_err: RefCell::new(None),
+        flush_task: RefCell::new(None),
+        live_tasks: Cell::new(0),
+    });
 
-    // Executor has to be created finally
-    let exe = smol::LocalExecutor::new();
-
-    // Spawn io tasks
-    let mut f_vec = Vec::new();
-    for tag in 0..ctrl.dev_info().queue_depth {
-        let q = q_rc.clone();
-        let tgt = tgt_rc.clone();
-
-        f_vec.push(exe.spawn(async move {
-            let t = &tgt;
-            let qp = &q;
-            match ublk_qcow2_io_fn(t, qp, tag).await {
-                Err(UblkError::QueueIsDown) | Ok(_) => {}
-                Err(e) => log::error!("ublk_qcow2_io_fn failed for tag {}: {}", tag, e),
-            }
-        }));
-    }
-
-    // Start ublk-qcow2 device
-    if let Err(e) = ublk_qcow2_start(&exe, &ctrl, &dev_rc, &tgt_rc, &q_rc) {
-        log::error!("qcow2: failed to start device: {e}");
-
-        // Cancel outstanding UBLK_IO_FETCH_REQ commands before
-        // UblkQueue::drop() unregisters the fixed file.
-        if let Err(stop_err) = ctrl.stop_dev() {
-            log::error!("qcow2: STOP_DEV failed during startup cleanup: {stop_err}");
+    // qcow2 runs its one queue on this thread, since Qcow2Dev is not
+    // Send. run_io_tasks owns the runtime and the queue, so their setup
+    // failing, or an io task failing before it registers its buffer,
+    // fails the start below instead of blocking it forever.
+    let dev = dev_rc.clone();
+    let tgt = tgt_rc.clone();
+    let shared_io = shared.clone();
+    let res = UblkRuntime::run_io_tasks(&dev_rc, 0, move |q, tag| {
+        let shared = shared_io.clone();
+        let tgt = tgt.clone();
+        if shared.start_task.borrow().is_none() {
+            shared.live_tasks.set(q.tags().count() as u16);
+            let (dev, tgt, shared_start) = (dev.clone(), tgt.clone(), shared.clone());
+            *shared.start_task.borrow_mut() = Some(libublk::tokio::task::spawn_local(async move {
+                qcow2_start(&dev, &tgt, &shared_start).await
+            }));
         }
+        async move {
+            let res = ublk_qcow2_io_fn(&tgt, &q, tag).await;
+            qcow2_io_task_exit(&tgt, &shared).await;
+            res
+        }
+    });
 
+    // UblkDev::drop closes the queue's char device. It has to go before
+    // `shared` and its `ctrl`, whose drop deletes the device and waits,
+    // on this very thread, for that char device to be closed.
+    drop(dev_rc);
+    res?;
+
+    let start_err = shared.start_err.borrow_mut().take();
+    if let Some(e) = start_err {
         return Err(e.into());
     }
-    log::info!("qcow2: device started");
-
-    // Tell parent we are up
-    comm_arc.send_dev_id(dev_id).unwrap();
-
-    // Drive IO tasks for moving on
-    ublk_qcow2_drive_exec(&exe, &tgt_rc, &q_rc);
-    smol::block_on(exe.run(async { futures::future::join_all(f_vec).await }));
-    log::info!("qcow2: queue is down");
-
-    // Shutdown ublk-qcow2 device
-    ublk_qcow2_shutdown(&exe, &tgt_rc, &q_rc)?;
-
     Ok(0)
 }

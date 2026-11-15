@@ -237,6 +237,23 @@ pub fn write_ublk_disk(ctrl: &UblkCtrl, bs: u32, size: usize) {
     assert!(out.status.success() == true);
 }
 
+/// O_DIRECT + O_DSYNC writes: the block layer issues each as a FUA
+/// write when the device advertises FUA, so this drives the
+/// UBLK_IO_F_FUA -> RWF_DSYNC passthrough of the loop target.
+pub fn write_ublk_disk_dsync(ctrl: &UblkCtrl) {
+    let dev_path = ctrl.get_bdev_path();
+    let arg_list = [
+        "if=/dev/zero".to_string(),
+        format!("of={}", dev_path),
+        "bs=4096".to_string(),
+        "count=256".to_string(),
+        "oflag=direct,dsync".to_string(),
+    ];
+    let out = Command::new("dd").args(arg_list).output().unwrap();
+
+    assert!(out.status.success() == true);
+}
+
 pub fn create_file_with_size(p: &Path, size: u64) -> std::io::Result<()> {
     // Open the file for writing. This will create the file if it doesn't exist.
     let file = File::create(p)?;
