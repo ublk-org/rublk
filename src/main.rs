@@ -31,8 +31,19 @@ mod shmem;
 mod vram;
 mod zoned;
 
-/// The executor every target runs on. Selected at compile time; the
-/// smol arm is added by the `smol-rt` feature (see src/smol_rt.rs).
+#[cfg(feature = "smol-rt")]
+mod smol_rt;
+
+/// The executor every target runs on, selected at compile time.
+///
+/// Any runtime wired in here must also expose an INHERENT `run_io_tasks`
+/// method delegating to its `UblkExecutor` impl: targets deliberately do
+/// not import the trait (a trait import would be an unused-import warning
+/// under the other alias arm), so a trait-only method would not resolve.
+/// See src/smol_rt.rs for the pattern.
+#[cfg(feature = "smol-rt")]
+pub(crate) type Rt = crate::smol_rt::SmolRuntime;
+#[cfg(not(feature = "smol-rt"))]
 pub(crate) type Rt = libublk::UblkRuntime;
 
 #[derive(Parser)]
