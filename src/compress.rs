@@ -3,7 +3,7 @@ use libublk::{
     ctrl::UblkCtrl,
     helpers::IoBuf,
     io::{BufDesc, UblkDev, UblkQueue},
-    UblkError, UblkRuntime,
+    TaskHandle, UblkError,
 };
 use rocksdb::{
     ColumnFamily, ColumnFamilyDescriptor, DBCompressionType, Options, SliceTransform, WriteBatch,
@@ -56,7 +56,7 @@ struct CompressQueue {
     /// io tasks still running; the last one out stops the eventfd task.
     live_tasks: Cell<u16>,
     /// The eventfd task, awaited by the last io task out.
-    event_task: RefCell<Option<libublk::tokio::task::JoinHandle<()>>>,
+    event_task: RefCell<Option<TaskHandle>>,
 }
 
 impl CompressQueue {
@@ -383,7 +383,7 @@ fn compress_queue_setup(q: Rc<UblkQueue>, db: Arc<DB>) -> Result<Rc<CompressQueu
     let cq = Rc::new(cq);
 
     let ecq = cq.clone();
-    let event_task = libublk::tokio::task::spawn_local(async move {
+    let event_task = libublk::spawn_local(async move {
         if let Err(e) = handle_eventfd(&ecq).await {
             log::error!("handle_eventfd failed: {}", e);
         }
@@ -405,7 +405,7 @@ async fn compress_io_task_exit(cq: &CompressQueue) {
     });
     let event_task = cq.event_task.borrow_mut().take();
     if let Some(task) = event_task {
-        let _ = task.await;
+        task.await;
     }
 }
 
@@ -417,7 +417,7 @@ fn q_async_fn(qid: u16, dev: &Arc<UblkDev>, db: Arc<DB>) -> Result<(), UblkError
     // fails the device handshake too; a hand-rolled block_on could not
     // report that, since the hook is private to libublk.
     let shared: Rc<RefCell<Option<Result<Rc<CompressQueue>, i32>>>> = Rc::new(RefCell::new(None));
-    UblkRuntime::run_io_tasks(dev, qid, move |q, tag| {
+    crate::Rt::run_io_tasks(dev, qid, move |q, tag| {
         let cq = shared
             .borrow_mut()
             .get_or_insert_with(|| compress_queue_setup(q, db.clone()))

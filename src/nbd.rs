@@ -17,7 +17,7 @@ use libublk::ctrl::UblkCtrl;
 use libublk::helpers::IoBuf;
 use libublk::io::{BufDesc, UblkDev, UblkQueue};
 use libublk::ops::{self, TgtFd};
-use libublk::{UblkError, UblkRuntime};
+use libublk::{TaskHandle, UblkError};
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
 use std::io::{Read, Write};
@@ -243,12 +243,7 @@ struct NbdQueue {
     /// io tasks still running; the last one out tears the connection down.
     live_tasks: Cell<u16>,
     /// The receive and send tasks, awaited by the last io task out.
-    aux_tasks: RefCell<
-        Option<(
-            libublk::tokio::task::JoinHandle<()>,
-            libublk::tokio::task::JoinHandle<()>,
-        )>,
-    >,
+    aux_tasks: RefCell<Option<(TaskHandle, TaskHandle)>>,
 }
 
 impl NbdQueue {
@@ -925,9 +920,9 @@ fn nbd_queue_setup(q: Rc<UblkQueue>, qid: u16, sock_raw: RawFd, send_zc: bool) -
     });
 
     let recv_nq = nq.clone();
-    let recv_task = libublk::tokio::task::spawn_local(async move { nbd_recv_task(&recv_nq).await });
+    let recv_task = libublk::spawn_local(async move { nbd_recv_task(&recv_nq).await });
     let send_nq = nq.clone();
-    let send_task = libublk::tokio::task::spawn_local(async move { nbd_send_task(&send_nq).await });
+    let send_task = libublk::spawn_local(async move { nbd_send_task(&send_nq).await });
     *nq.aux_tasks.borrow_mut() = Some((recv_task, send_task));
     nq
 }
@@ -943,8 +938,8 @@ async fn nbd_io_task_exit(nq: &NbdQueue) {
     nbd_poison(nq, -libc::EPIPE);
     let aux = nq.aux_tasks.borrow_mut().take();
     if let Some((recv_task, send_task)) = aux {
-        let _ = send_task.await;
-        let _ = recv_task.await;
+        send_task.await;
+        recv_task.await;
     }
 }
 
@@ -956,7 +951,7 @@ fn q_fn(qid: u16, dev: &Arc<UblkDev>, tflags: u16, send_zc: bool) -> Result<(), 
     // block_on could not report that, since the hook is private to
     // libublk, and run_target would wait for the queue forever.
     let shared: Rc<RefCell<Option<Rc<NbdQueue>>>> = Rc::new(RefCell::new(None));
-    UblkRuntime::run_io_tasks(dev, qid, move |q, tag| {
+    crate::Rt::run_io_tasks(dev, qid, move |q, tag| {
         let nq = shared
             .borrow_mut()
             .get_or_insert_with(|| nbd_queue_setup(q, qid, sock_raw, send_zc))

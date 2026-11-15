@@ -4,8 +4,7 @@ use libublk::ctrl::UblkCtrl;
 use libublk::helpers::IoBuf;
 use libublk::io::{BufDesc, UblkDev, UblkQueue};
 use libublk::ops::{self, TgtFd};
-use libublk::UblkError;
-use libublk::UblkRuntime;
+use libublk::{TaskHandle, UblkError};
 use qcow2_rs::dev::{Qcow2Dev, Qcow2DevParams};
 use qcow2_rs::error::Qcow2Result;
 use qcow2_rs::ops::*;
@@ -276,12 +275,12 @@ struct QcowQueue {
     ctrl: Arc<UblkCtrl>,
     comm: Arc<crate::DevIdComm>,
     /// Prepares the qcow2 image, then hands the start to `start_thread`
-    start_task: RefCell<Option<libublk::tokio::task::JoinHandle<()>>>,
+    start_task: RefCell<Option<TaskHandle>>,
     /// Starts the device; joined by the last io task out
     start_thread: RefCell<Option<std::thread::JoinHandle<Result<(), UblkError>>>>,
     /// Why the device could not be started
     start_err: RefCell<Option<UblkError>>,
-    flush_task: RefCell<Option<libublk::tokio::task::JoinHandle<()>>>,
+    flush_task: RefCell<Option<TaskHandle>>,
     /// io tasks still running
     live_tasks: Cell<u16>,
 }
@@ -327,7 +326,7 @@ async fn qcow2_start<T: Qcow2IoOps + 'static>(
     // Flush qcow2 meta with a 50ms delay, matching the old executor's
     // delayed flush task
     let flush_tgt = tgt.clone();
-    let flush_task = libublk::tokio::task::spawn_local(async move {
+    let flush_task = libublk::spawn_local(async move {
         loop {
             match libublk::ops::sleep(std::time::Duration::from_millis(50)) {
                 Ok(op) => {
@@ -391,7 +390,7 @@ async fn qcow2_io_task_exit<T: Qcow2IoOps>(tgt: &Qcow2Tgt<T>, shared: &QcowQueue
     log::info!("qcow2: queue is down");
     let flush_task = shared.flush_task.borrow_mut().take();
     if let Some(task) = flush_task {
-        task.abort();
+        task.cancel();
     }
     // The start is over by now: the io tasks only exit once the device
     // was started and stopped, or once their registration failed and the
@@ -416,7 +415,7 @@ async fn qcow2_io_task_exit<T: Qcow2IoOps>(tgt: &Qcow2Tgt<T>, shared: &QcowQueue
     }
     let start_task = shared.start_task.borrow_mut().take();
     if let Some(task) = start_task {
-        let _ = task.await;
+        task.await;
     }
 }
 
@@ -486,13 +485,13 @@ pub(crate) fn ublk_add_qcow2(
     let dev = dev_rc.clone();
     let tgt = tgt_rc.clone();
     let shared_io = shared.clone();
-    let res = UblkRuntime::run_io_tasks(&dev_rc, 0, move |q, tag| {
+    let res = crate::Rt::run_io_tasks(&dev_rc, 0, move |q, tag| {
         let shared = shared_io.clone();
         let tgt = tgt.clone();
         if shared.start_task.borrow().is_none() {
             shared.live_tasks.set(q.tags().count() as u16);
             let (dev, tgt, shared_start) = (dev.clone(), tgt.clone(), shared.clone());
-            *shared.start_task.borrow_mut() = Some(libublk::tokio::task::spawn_local(async move {
+            *shared.start_task.borrow_mut() = Some(libublk::spawn_local(async move {
                 qcow2_start(&dev, &tgt, &shared_start).await
             }));
         }
