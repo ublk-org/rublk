@@ -532,9 +532,11 @@ pub(crate) fn ublk_add_compress(
         };
         if let Some(ref args) = args_opt {
             args.gen_arg.apply_read_only(dev);
-            let val = serde_json::json!({"compress": { "dir": &db_path }});
-            dev.set_target_json(val);
         }
+        // libublk rewrites the device json on recovery too, from whatever
+        // is set here, so the next recovery needs it as much as the first
+        let val = serde_json::json!({"compress": { "dir": &db_path }});
+        dev.set_target_json(val);
         Ok(())
     };
 
