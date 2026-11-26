@@ -14,7 +14,7 @@ mod null {
         let ctrl = run_rublk_add_dev(cmd_line);
         read_ublk_disk(&ctrl);
         check_block_size(&ctrl, bs);
-        run_rublk_del_dev(ctrl, aa);
+        run_rublk_del_dev(ctrl, aa && support_del_dev_async());
     }
     #[test]
     fn test_ublk_add_del_null() {

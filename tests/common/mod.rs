@@ -680,6 +680,26 @@ pub fn shmem_zc_fio(ctrl: &UblkCtrl, htlb: &HugetlbFile, verify: bool) {
     }
 }
 
+/// DEL_DEV_ASYNC arrived in Linux 6.8; older kernels answer it with
+/// EOPNOTSUPP (ENOTSUPP in-kernel). Probe with a throwaway
+/// control-only device: on success the probe deleted it, otherwise
+/// the handle's drop does.
+pub fn support_del_dev_async() -> bool {
+    let ctrl = libublk::ctrl::UblkCtrlBuilder::default()
+        .name("del_async_probe")
+        .depth(4)
+        .nr_queues(1)
+        .id(-1)
+        .dev_flags(libublk::UblkFlags::UBLK_DEV_F_ADD_DEV)
+        .build()
+        .unwrap();
+    match ctrl.del_dev_async() {
+        Ok(_) => true,
+        Err(libublk::UblkError::UringIOError(e)) if e == -libc::EOPNOTSUPP || e == -524 => false,
+        Err(e) => panic!("DEL_DEV_ASYNC probe failed: {:?}", e),
+    }
+}
+
 /// Write `count` blocks of `bs_mb` MiB from `src` to the offset of `seek_mb` MiB
 pub fn dd_write_dev(ctrl: &UblkCtrl, src: &str, bs_mb: u64, seek_mb: u64, count: u64) -> bool {
     dd_write_dev_kb(ctrl, src, bs_mb << 10, seek_mb << 10, count)
