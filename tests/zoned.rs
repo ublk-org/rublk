@@ -174,6 +174,23 @@ mod zoned {
     const ZONE_COND_CLOSED: u32 = 4;
     const ZONE_COND_FULL: u32 = 14;
 
+    /// Delete the device if the test fails, otherwise its zone files are
+    /// kept open, and the device is left behind. Don't panic here, since
+    /// it is run from unwinding.
+    struct DelOnPanic(String);
+    impl Drop for DelOnPanic {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                return;
+            }
+            if let Some(dir) = get_curr_bin_dir() {
+                let _ = Command::new(dir.join("rublk"))
+                    .args(["del", "-n", &self.0])
+                    .status();
+            }
+        }
+    }
+
     /// Report all zones, and `None` is returned if this `blkzone` is too old
     /// to show zone capacity.
     fn blkzone_report(ctrl: &UblkCtrl) -> Option<Vec<ZoneRep>> {
@@ -898,6 +915,114 @@ mod zoned {
                 );
             }
         }
+
+        run_rublk_del_dev(ctrl, false);
+    }
+
+    /// Write pointer is aligned with logical block size even though the zone
+    /// file isn't, which may be left by one failed write, both when the
+    /// device is added again and when it is recovered.
+    #[test]
+    fn test_ublk_zoned_unaligned_zone_file() {
+        if !support_ublk() {
+            return;
+        }
+        if !support_zoned() {
+            return;
+        }
+        if !has_blkzone() {
+            return;
+        }
+
+        let path_dir = tempfile::TempDir::new().unwrap();
+        let path_str = path_dir.path().to_string_lossy().to_string();
+        let add_dev = || {
+            run_rublk_add_dev(
+                [
+                    "add",
+                    "zoned",
+                    "--zone-size",
+                    "4",
+                    "--conv-zones",
+                    "0",
+                    "--size",
+                    "16",
+                    "--logical-block-size",
+                    "4096",
+                    "-r",
+                    "--path",
+                    &path_str,
+                ]
+                .to_vec(),
+            )
+        };
+
+        {
+            let ctrl = add_dev();
+            // this device id may be reused by other tests after it is deleted
+            let _del = DelOnPanic(ctrl.dev_info().dev_id.to_string());
+            if blkzone_report(&ctrl).is_none() {
+                run_rublk_del_dev(ctrl, false);
+                return;
+            }
+            assert!(dd_write_dev_kb(&ctrl, "/dev/zero", 8, 0, 1));
+            run_rublk_del_dev(ctrl, false);
+        }
+
+        // The directory is locked until the daemon exits, and the device
+        // can't be added again before that.
+        for _ in 0..50 {
+            use std::os::unix::io::AsRawFd;
+            let d = std::fs::File::open(path_dir.path()).unwrap();
+            if unsafe { libc::flock(d.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+
+        // 4K at `off_kb` is read as zero
+        let read_zero = |ctrl: &UblkCtrl, off_kb: u64| {
+            let res = Command::new("dd")
+                .arg(format!("if={}", ctrl.get_bdev_path()))
+                .args(["bs=4K", "count=1", "iflag=direct"])
+                .arg(format!("skip={}", off_kb / 4))
+                .output()
+                .unwrap();
+            res.status.success() && res.stdout.len() == 4096 && res.stdout.iter().all(|b| *b == 0)
+        };
+
+        // 1K is left in zone 0 behind its data
+        let append_1k = || {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(path_dir.path().join("seq-000000"))
+                .unwrap();
+            f.write_all(&[0xff_u8; 1024]).unwrap();
+        };
+        append_1k();
+
+        let ctrl = add_dev();
+        let _del = DelOnPanic(ctrl.dev_info().dev_id.to_string());
+        let z = blkzone_report(&ctrl).unwrap().remove(0);
+        assert!(z.wptr == 16, "{:?}", z);
+        // the partial data isn't read
+        assert!(read_zero(&ctrl, 8));
+        // and the zone can be written from its write pointer
+        assert!(dd_write_dev_kb(&ctrl, "/dev/zero", 4, 8, 1));
+        let z = blkzone_report(&ctrl).unwrap().remove(0);
+        assert!(z.wptr == 24, "{:?}", z);
+
+        // the same after recovery, in which block size isn't from command
+        // line
+        append_1k();
+        run_ublk_recover(&ctrl);
+        let z = blkzone_report(&ctrl).unwrap().remove(0);
+        assert!(z.wptr == 24, "{:?}", z);
+        assert!(read_zero(&ctrl, 12));
+        assert!(dd_write_dev_kb(&ctrl, "/dev/zero", 4, 12, 1));
+        let z = blkzone_report(&ctrl).unwrap().remove(0);
+        assert!(z.wptr == 32, "{:?}", z);
 
         run_rublk_del_dev(ctrl, false);
     }
