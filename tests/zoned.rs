@@ -919,6 +919,136 @@ mod zoned {
         run_rublk_del_dev(ctrl, false);
     }
 
+    /// Writing a sequential zone fails with ENOSPC, not EIO, when the file
+    /// system of the zone files is full, and the zone can be written from
+    /// its write pointer again after space is freed.
+    #[test]
+    fn test_ublk_zoned_enospc() {
+        if !support_ublk() {
+            return;
+        }
+        if !support_zoned() {
+            return;
+        }
+        if !has_blkzone() {
+            return;
+        }
+
+        struct Tmpfs<'a>(&'a str);
+        impl Drop for Tmpfs<'_> {
+            fn drop(&mut self) {
+                // zone files may not be closed yet after deleting device
+                for _ in 0..20 {
+                    let res = Command::new("umount").arg(self.0).status();
+                    if res.map(|s| s.success()).unwrap_or(false) {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                println!("can't unmount {}, detach it", self.0);
+                let _ = Command::new("umount").args(["-l", self.0]).status();
+            }
+        }
+
+        const MB: u64 = (1 << 20) >> 9; // sectors
+        const ZS: u64 = 4; // MiB
+        let path_dir = tempfile::TempDir::new().unwrap();
+        let path_str = path_dir.path().to_string_lossy().to_string();
+
+        // zone files on 6M tmpfs: it becomes full in the middle of zone 1
+        let mounted = Command::new("mount")
+            .args(["-t", "tmpfs", "-o", "size=6m", "tmpfs", &path_str])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !mounted {
+            println!("SKIP: can't mount tmpfs on {}", path_str);
+            return;
+        }
+        let _tmpfs = Tmpfs(&path_str);
+
+        const TEST: &str = "zoned_enospc";
+        let size = (4 * ZS).to_string();
+        let id = run_rublk_add_dev_id(
+            [
+                "add",
+                "zoned",
+                "--zone-size",
+                "4",
+                "--conv-zones",
+                "0",
+                "--size",
+                &size,
+                "--path",
+                &path_str,
+            ]
+            .to_vec(),
+        );
+        // dropped before `_tmpfs`, and created before anything may panic
+        let _del = DelOnPanic(id.to_string());
+        let ctrl = wait_dev_live(id);
+        if blkzone_report(&ctrl).is_none() {
+            run_rublk_del_dev(ctrl, false);
+            return;
+        }
+        let expect = ExpectIoErrors::new(TEST, &ctrl);
+        let bdev = ctrl.get_bdev_path();
+
+        // Fill zone 0 and zone 1.
+        //
+        // One dd block must not be split, so it isn't bigger than the max
+        // io size: if the first part of one split block fails, block layer
+        // aborts the plugged rest with EIO, and dd sees EIO instead of
+        // ENOSPC.
+        let res = Command::new("timeout")
+            .args(["60", "dd", "if=/dev/zero", "bs=64K", "count=128"])
+            .arg(format!("of={}", bdev))
+            .arg("oflag=direct")
+            .env("LC_ALL", "C") // error message is checked
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            !res.status.success() && err.contains("No space left on device"),
+            "{}",
+            err
+        );
+
+        // zone 1 isn't filled, and its write pointer is the end of its zone
+        // file
+        let z = blkzone_report(&ctrl).unwrap().remove(1);
+        let len = std::fs::metadata(path_dir.path().join("seq-000001"))
+            .unwrap()
+            .len();
+        assert!(
+            z.wptr < ZS * MB && z.wptr == len >> 9,
+            "{:?}, zone file size {}",
+            z,
+            len
+        );
+
+        // resetting zone 0 frees space, then the rest of zone 1 is written
+        assert!(blkzone_mgmt(&ctrl, "reset", 0));
+        let res = Command::new("timeout")
+            .args(["60", "dd", "if=/dev/zero", "bs=64K"])
+            .arg(format!("of={}", bdev))
+            .arg(format!("seek={}", (ZS * MB + z.wptr) << 9))
+            .arg(format!("count={}", (ZS * MB - z.wptr) << 9))
+            .args(["iflag=count_bytes", "oflag=direct,seek_bytes"])
+            .output()
+            .unwrap();
+        assert!(
+            res.status.success(),
+            "{}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let z = blkzone_report(&ctrl).unwrap().remove(1);
+        assert!(z.cond == ZONE_COND_FULL, "{:?}", z);
+
+        drop(expect);
+        run_rublk_del_dev(ctrl, false);
+    }
+
     /// Write pointer is aligned with logical block size even though the zone
     /// file isn't, which may be left by one failed write, both when the
     /// device is added again and when it is recovered.

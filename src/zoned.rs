@@ -57,8 +57,13 @@ struct ZoneState {
 
 impl ZoneState {
     #[inline(always)]
-    fn set_seq_err(&mut self, msg: String) -> anyhow::Error {
+    fn mark_seq_err(&mut self) {
         self.flags.insert(ZoneFlags::SEQ_ERROR);
+    }
+
+    #[inline(always)]
+    fn set_seq_err(&mut self, msg: String) -> anyhow::Error {
+        self.mark_seq_err();
         ZIOError::UpdateSeq(msg).into()
     }
 
@@ -1211,6 +1216,17 @@ fn read_write_data(fd: i32, addr: *mut c_void, bytes: usize, offset: u64) -> Res
     }
 }
 
+/// Error of a failed zone write to be seen by ublk driver
+///
+/// Only being out of space is passed on, because other errors may have
+/// special meaning for block layer, such as EOVERFLOW(max active zones).
+fn zone_write_error(err: i32) -> i32 {
+    match -err {
+        libc::ENOSPC | libc::EDQUOT => -libc::ENOSPC,
+        _ => -libc::EIO,
+    }
+}
+
 async fn handle_plain_write(
     tgt: &ZonedTgt,
     q: &UblkQueue<'_>,
@@ -1322,7 +1338,7 @@ async fn handle_write(
         }
 
         let res = handle_plain_write(tgt, q, tag, iod.start_sector, iod.nr_sectors).await?;
-        return Ok((u64::MAX, res));
+        return Ok((u64::MAX, if res < 0 { zone_write_error(res) } else { res }));
     }
 
     let zone_end = z.start + z.capacity as u64;
@@ -1394,9 +1410,14 @@ async fn handle_write(
         }
     }
 
+    // A failed write may leave the zone file behind the write pointer, so
+    // update the zone from its file before the zone is used again.
+    //
+    // ENOSPC of a full backing file system has to reach the kernel as such,
+    // not as EIO.
     if res < 0 {
-        let mut zs = z.get_stat_mut();
-        bail!(zs.set_seq_err(format!("append fail: {zno} {res}")));
+        z.get_stat_mut().mark_seq_err();
+        return Ok((sector, zone_write_error(res)));
     }
 
     Ok((sector, res))
