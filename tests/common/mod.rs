@@ -371,7 +371,8 @@ pub fn run_rublk_cmd(s: Vec<&str>, exp_len: usize) -> String {
     panic!("`rublk {}` isn't done in 60 seconds", cmdline);
 }
 
-pub fn run_rublk_add_dev(s: Vec<&str>) -> UblkCtrl {
+/// Add one device and return its id, without waiting until it is live
+pub fn run_rublk_add_dev_id(s: Vec<&str>) -> i32 {
     let buf = run_rublk_cmd(s, 64);
     let id_regx = regex::Regex::new(r"dev id (\d+)").unwrap();
 
@@ -384,6 +385,11 @@ pub fn run_rublk_add_dev(s: Vec<&str>) -> UblkCtrl {
     };
     assert!(id >= 0);
 
+    id
+}
+
+/// Wait until the just added device is live
+pub fn wait_dev_live(id: i32) -> UblkCtrl {
     let ctrl = UblkCtrl::new_simple(id).unwrap();
     ublk_state_wait_until(&ctrl, sys::UBLK_S_DEV_LIVE as u16, 5000);
 
@@ -392,6 +398,10 @@ pub fn run_rublk_add_dev(s: Vec<&str>) -> UblkCtrl {
     assert!(Path::new(&dev_path).exists() == true);
 
     ctrl
+}
+
+pub fn run_rublk_add_dev(s: Vec<&str>) -> UblkCtrl {
+    wait_dev_live(run_rublk_add_dev_id(s))
 }
 
 pub fn run_rublk_del_dev(ctrl: UblkCtrl, async_del: bool) {

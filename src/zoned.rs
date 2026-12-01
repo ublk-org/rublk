@@ -57,8 +57,13 @@ struct ZoneState {
 
 impl ZoneState {
     #[inline(always)]
-    fn set_seq_err(&mut self, msg: String) -> anyhow::Error {
+    fn mark_seq_err(&mut self) {
         self.flags.insert(ZoneFlags::SEQ_ERROR);
+    }
+
+    #[inline(always)]
+    fn set_seq_err(&mut self, msg: String) -> anyhow::Error {
+        self.mark_seq_err();
         ZIOError::UpdateSeq(msg).into()
     }
 
@@ -369,6 +374,8 @@ struct ZonedTgt {
     _buf: Option<RamBuf>,
     zfiles: Vec<File>,
     cfg: TgtCfg,
+    // logical block size of the device
+    lbs: u64,
     // lock of the base directory, which is released when it is closed
     _base_lock: Option<File>,
     // queue of the flush thread, each flush sends the eventfd to be
@@ -495,8 +502,15 @@ impl ZonedTgt {
         }
 
         let zno = self.get_zone_no(z.start);
+        // A failed write may leave partial data which isn't aligned with
+        // logical block size, and nothing can be written to one unaligned
+        // write pointer. So round the size down, and the partial data is
+        // overwritten by the next write.
+        //
+        // The zone file isn't truncated, because the rest of one short
+        // write may still be in flight.
         let secs = match self.back_file_size(zno) {
-            Ok(s) => s >> 9,
+            Ok(s) => (s & !(self.lbs - 1)) >> 9,
             Err(e) => {
                 bail!(zs.set_seq_err(format!("read zone {zno} file size failed {e:?}")));
             }
@@ -555,7 +569,12 @@ impl ZonedTgt {
     }
 
     #[allow(clippy::uninit_vec)]
-    fn new(cfg: TgtCfg, new_dev: bool, base_lock: Option<File>) -> anyhow::Result<ZonedTgt> {
+    fn new(
+        cfg: TgtCfg,
+        new_dev: bool,
+        base_lock: Option<File>,
+        lbs: u64,
+    ) -> anyhow::Result<ZonedTgt> {
         let ram_backed = cfg.base.is_none();
         let _buf = if ram_backed {
             let size = usize::try_from(cfg.size).map_err(|_| {
@@ -609,6 +628,7 @@ impl ZonedTgt {
             _buf,
             zfiles: Vec::new(),
             cfg,
+            lbs,
             _base_lock: base_lock,
             flush_tx: None,
         };
@@ -1129,12 +1149,26 @@ async fn handle_read(
         // read is short if it covers anything behind. Read again after a
         // short read: 0 tells that the end of file is really reached, and
         // any other reason of the short read shows up as one failure.
+        //
+        // And nothing is valid behind the write pointer of sequential
+        // zone, even though the zone file may hold partial data left by
+        // one failed write there.
+        let limit = {
+            let z = tgt.get_zone(iod.start_sector);
+
+            if z.r#type == BLK_ZONE_TYPE_CONVENTIONAL {
+                bytes
+            } else {
+                let wp = z.get_stat().wp;
+                (wp.saturating_sub(iod.start_sector) << 9).min(bytes as u64) as usize
+            }
+        };
         let mut done = 0_usize;
-        while done < bytes {
+        while done < limit {
             let sqe = opcode::Read::new(
                 types::Fd(zfd),
                 unsafe { (buf_addr as *mut u8).add(done) },
-                (bytes - done) as u32,
+                (limit - done) as u32,
             )
             .offset(zf_offset + done as u64)
             .build();
@@ -1147,7 +1181,8 @@ async fn handle_read(
             }
             done += res as usize;
         }
-        // what is behind the end of file is read as zero
+        // what is behind the write pointer or the end of file is read as
+        // zero
         if done < bytes {
             unsafe { memset(buf_addr.add(done), 0, bytes - done) };
         }
@@ -1159,6 +1194,36 @@ async fn handle_read(
 
         //write data from ram-backed zoned buffer to ublkc request
         handle_read_copy(fd, bytes, offset, addr, cond == BLK_ZONE_COND_EMPTY)
+    }
+}
+
+/// Read the whole data of one write request from /dev/ublkcN
+///
+/// It has to be read in full: ublk driver completes zone append in full if
+/// the result isn't negative, and write too since linux commit a8a79eba22dc,
+/// so a short read can't be returned as it is.
+fn read_write_data(fd: i32, addr: *mut c_void, bytes: usize, offset: u64) -> Result<(), i32> {
+    let res = unsafe { pread(fd, addr, bytes, offset.try_into().unwrap()) };
+
+    if res < 0 {
+        Err(-std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO))
+    } else if res as usize != bytes {
+        Err(-libc::EIO)
+    } else {
+        Ok(())
+    }
+}
+
+/// Error of a failed zone write to be seen by ublk driver
+///
+/// Only being out of space is passed on, because other errors may have
+/// special meaning for block layer, such as EOVERFLOW(max active zones).
+fn zone_write_error(err: i32) -> i32 {
+    match -err {
+        libc::ENOSPC | libc::EDQUOT => -libc::ENOSPC,
+        _ => -libc::EIO,
     }
 }
 
@@ -1180,27 +1245,41 @@ async fn handle_plain_write(
         let zf_offset = (start_sector << 9) & (tgt.cfg.zone_size - 1);
 
         // read data from ublk driver first
-        let res = unsafe { pread(fd, buf_addr, bytes, offset.try_into().unwrap()) };
-        if res < 0 {
-            return Ok(res as i32);
+        if let Err(e) = read_write_data(fd, buf_addr, bytes, offset) {
+            return Ok(e);
         }
 
-        // handle the write
-        let sqe = opcode::Write::new(types::Fd(zfd), buf_addr as *const u8, bytes as u32)
-            .offset(zf_offset)
+        // Handle the write, and write the rest after a short write: the io
+        // has to be completed in full or with the error, because a short
+        // completion of a zoned write isn't handled as such.
+        let mut done = 0;
+        while done < bytes {
+            let sqe = opcode::Write::new(
+                types::Fd(zfd),
+                unsafe { (buf_addr as *const u8).add(done) },
+                (bytes - done) as u32,
+            )
+            .offset(zf_offset + done as u64)
             .build();
-        q.ublk_submit_sqe(sqe).await
+            let res = q.ublk_submit_sqe(sqe).await;
+            if res <= 0 {
+                return Ok(if res < 0 { res } else { -libc::EIO });
+            }
+            done += res as usize;
+        }
+        bytes as i32
     } else {
         let off = start_sector << 9;
         let addr = (tgt.start + off) as *mut c_void;
 
-        unsafe {
-            //read data from /dev/ublkcN to the zoned ramdisk
-            pread(fd, addr, bytes, offset.try_into().unwrap()) as i32
+        //read data from /dev/ublkcN to the zoned ramdisk
+        match read_write_data(fd, addr, bytes, offset) {
+            Ok(()) => bytes as i32,
+            Err(e) => e,
         }
     };
 
-    Ok(res as i32)
+    Ok(res)
 }
 
 async fn handle_flush(
@@ -1259,7 +1338,7 @@ async fn handle_write(
         }
 
         let res = handle_plain_write(tgt, q, tag, iod.start_sector, iod.nr_sectors).await?;
-        return Ok((u64::MAX, res));
+        return Ok((u64::MAX, if res < 0 { zone_write_error(res) } else { res }));
     }
 
     let zone_end = z.start + z.capacity as u64;
@@ -1331,9 +1410,14 @@ async fn handle_write(
         }
     }
 
+    // A failed write may leave the zone file behind the write pointer, so
+    // update the zone from its file before the zone is used again.
+    //
+    // ENOSPC of a full backing file system has to reach the kernel as such,
+    // not as EIO.
     if res < 0 {
-        let mut zs = z.get_stat_mut();
-        bail!(zs.set_seq_err(format!("append fail: {zno} {res}")));
+        z.get_stat_mut().mark_seq_err();
+        return Ok((sector, zone_write_error(res)));
     }
 
     Ok((sector, res))
@@ -1604,7 +1688,24 @@ pub(crate) fn ublk_add_zoned(
         },
         _ => None,
     };
-    let zoned_tgt = match ZonedTgt::new(cfg, is_new, base_lock) {
+    // Block size comes from command line when the device is added, see
+    // `tgt_init`, and it is kept by ublk driver over recovery.
+    let lbs = match opt {
+        Some(ref o) => o.gen_arg.logical_block_size.unwrap_or(512) as u64,
+        None => {
+            let mut p = libublk::sys::ublk_params::default();
+            match ctrl.get_params(&mut p) {
+                Ok(_) if (9..=12).contains(&p.basic.logical_bs_shift) => {
+                    1_u64 << p.basic.logical_bs_shift
+                }
+                _ => {
+                    log::warn!("zoned: can't get logical block size for recovery, use 512");
+                    512
+                }
+            }
+        }
+    };
+    let zoned_tgt = match ZonedTgt::new(cfg, is_new, base_lock, lbs) {
         Ok(t) => Arc::new(t),
         Err(e) => {
             if let Some(sb) = new_sb {
