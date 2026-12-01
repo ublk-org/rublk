@@ -53,6 +53,9 @@ struct ZoneState {
     flags: ZoneFlags,
     cond: libublk::sys::blk_zone_cond,
     wp: u64,
+    /// writes in flight to this sequential zone, each one owns the sectors
+    /// reserved by moving `wp` forward
+    nr_writes: u32,
 }
 
 impl ZoneState {
@@ -501,6 +504,17 @@ impl ZonedTgt {
             return Ok(());
         }
 
+        // The zone file doesn't tell where the write pointer is if any write
+        // is in flight: one which isn't done yet may land behind the end of
+        // the file, and the sectors reserved for it would be handed out
+        // again if the write pointer were moved back now.
+        //
+        // The write pointer in memory is never behind any reserved sector,
+        // so keep it, and the zone is updated after all writes are done.
+        if zs.nr_writes > 0 {
+            return Ok(());
+        }
+
         let zno = self.get_zone_no(z.start);
         // A failed write may leave partial data which isn't aligned with
         // logical block size, and nothing can be written to one unaligned
@@ -614,6 +628,7 @@ impl ZonedTgt {
                         BLK_ZONE_COND_EMPTY
                     },
                     flags: ZoneFlags::empty(),
+                    nr_writes: 0,
                 }),
             })
             .collect();
@@ -1385,6 +1400,7 @@ async fn handle_write(
         }
 
         zs.wp += iod.nr_sectors as u64;
+        zs.nr_writes += 1;
 
         (zs.wp, sector)
     };
@@ -1394,10 +1410,13 @@ async fn handle_write(
         tgt.back_file_preallocate(q, sector, iod.nr_sectors).await;
     }
 
-    let res = handle_plain_write(tgt, q, tag, sector, iod.nr_sectors).await?;
-    if wp == zone_end {
-        let mut zs = z.get_stat_mut();
+    let res = handle_plain_write(tgt, q, tag, sector, iod.nr_sectors).await;
+    let mut zs = z.get_stat_mut();
 
+    // This write is done, no matter if it succeeds or not
+    zs.nr_writes -= 1;
+    let res = res?;
+    if wp == zone_end {
         // The zone isn't locked when this write is in progress, so it may
         // have been closed, either explicitly or implicitly for opening
         // another zone, and it may have been finished or reset too.
@@ -1411,12 +1430,13 @@ async fn handle_write(
     }
 
     // A failed write may leave the zone file behind the write pointer, so
-    // update the zone from its file before the zone is used again.
+    // update the zone from its file before the zone is used again, which
+    // has to wait until the other writes in flight to this zone are done.
     //
     // ENOSPC of a full backing file system has to reach the kernel as such,
     // not as EIO.
     if res < 0 {
-        z.get_stat_mut().mark_seq_err();
+        zs.mark_seq_err();
         return Ok((sector, zone_write_error(res)));
     }
 
