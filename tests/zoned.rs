@@ -191,6 +191,24 @@ mod zoned {
         }
     }
 
+    /// Unmount the directory when it is dropped, and it is used for the
+    /// file system holding zone files too, which may not be closed yet
+    /// after deleting device.
+    struct Umount<'a>(&'a str);
+    impl Drop for Umount<'_> {
+        fn drop(&mut self) {
+            for _ in 0..20 {
+                let res = Command::new("umount").arg(self.0).status();
+                if res.map(|s| s.success()).unwrap_or(false) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            println!("can't unmount {}, detach it", self.0);
+            let _ = Command::new("umount").args(["-l", self.0]).status();
+        }
+    }
+
     /// Report all zones, and `None` is returned if this `blkzone` is too old
     /// to show zone capacity.
     fn blkzone_report(ctrl: &UblkCtrl) -> Option<Vec<ZoneRep>> {
@@ -934,22 +952,6 @@ mod zoned {
             return;
         }
 
-        struct Tmpfs<'a>(&'a str);
-        impl Drop for Tmpfs<'_> {
-            fn drop(&mut self) {
-                // zone files may not be closed yet after deleting device
-                for _ in 0..20 {
-                    let res = Command::new("umount").arg(self.0).status();
-                    if res.map(|s| s.success()).unwrap_or(false) {
-                        return;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-                println!("can't unmount {}, detach it", self.0);
-                let _ = Command::new("umount").args(["-l", self.0]).status();
-            }
-        }
-
         const MB: u64 = (1 << 20) >> 9; // sectors
         const ZS: u64 = 4; // MiB
         let path_dir = tempfile::TempDir::new().unwrap();
@@ -965,7 +967,7 @@ mod zoned {
             println!("SKIP: can't mount tmpfs on {}", path_str);
             return;
         }
-        let _tmpfs = Tmpfs(&path_str);
+        let _tmpfs = Umount(&path_str);
 
         const TEST: &str = "zoned_enospc";
         let size = (4 * ZS).to_string();
@@ -1052,6 +1054,131 @@ mod zoned {
     /// Write pointer is aligned with logical block size even though the zone
     /// file isn't, which may be left by one failed write, both when the
     /// device is added again and when it is recovered.
+    /// Many zone appends are in flight to one zone when the backing file
+    /// system becomes full
+    ///
+    /// Zone append can't be issued from userspace directly, so btrfs is
+    /// used: lots of its appends fail when others to the same zone are
+    /// still in flight. Write pointer can't be figured out from the zone
+    /// file until all of them are done, then it has to be the end of the
+    /// zone file again.
+    #[test]
+    fn test_ublk_zoned_enospc_append() {
+        if !support_ublk() {
+            return;
+        }
+        if !support_zoned() {
+            return;
+        }
+        if !has_blkzone() || !has_mkfs_btrfs() {
+            return;
+        }
+
+        const MB: u64 = (1 << 20) >> 9; // sectors
+        const ZS: u64 = 4; // MiB
+        const NR_ZONES: u64 = 64;
+        let path_dir = tempfile::TempDir::new().unwrap();
+        let path_str = path_dir.path().to_string_lossy().to_string();
+
+        // zone files on 40M tmpfs, which is much smaller than the device
+        let mounted = Command::new("mount")
+            .args(["-t", "tmpfs", "-o", "size=40m", "tmpfs", &path_str])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !mounted {
+            println!("SKIP: can't mount tmpfs on {}", path_str);
+            return;
+        }
+        let _tmpfs = Umount(&path_str);
+
+        const TEST: &str = "zoned_enospc_append";
+        let size = (NR_ZONES * ZS).to_string();
+        let mut cmdline = ["add", "zoned", "--zone-size", "4", "--conv-zones", "0"].to_vec();
+        cmdline.extend(["--logical-block-size", "4096", "-q", "2"]);
+        cmdline.extend(["--size", &size, "--path", &path_str]);
+        let id = run_rublk_add_dev_id(cmdline);
+        // dropped before `_tmpfs`, and created before anything may panic
+        let _del = DelOnPanic(id.to_string());
+        let ctrl = wait_dev_live(id);
+        if blkzone_report(&ctrl).is_none() {
+            run_rublk_del_dev(ctrl, false);
+            return;
+        }
+        let expect = ExpectIoErrors::new(TEST, &ctrl);
+
+        mkfs(&ctrl, "btrfs", ["-O", "zoned", "-f"].to_vec());
+        let mnt_dir = tempfile::TempDir::new().unwrap();
+        let mnt_str = mnt_dir.path().to_string_lossy().to_string();
+        let mounted = Command::new("mount")
+            .args([&ctrl.get_bdev_path(), &mnt_str])
+            .status()
+            .unwrap()
+            .success();
+        assert!(mounted, "can't mount btrfs");
+        // dropped before `_del`
+        let btrfs = Umount(&mnt_str);
+
+        // 144M is written to 40M of zone files by 6 writers
+        let writers: Vec<_> = (0..6)
+            .map(|i| {
+                Command::new("timeout")
+                    .args(["120", "dd", "if=/dev/urandom", "bs=1M", "count=24"])
+                    .arg(format!("of={}/f{}", mnt_str, i))
+                    .arg("conv=fsync")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        let failed = writers
+            .into_iter()
+            .map(|mut w| w.wait().unwrap().success())
+            .filter(|ok| !ok)
+            .count();
+        assert!(failed > 0, "no writer fails on full backing file system");
+        // all writes are done after btrfs is unmounted
+        drop(btrfs);
+
+        // report zones updates every zone with failed write from its file
+        let zones = blkzone_report(&ctrl).unwrap();
+        assert!(zones.len() as u64 == NR_ZONES);
+        for (i, z) in zones.iter().enumerate() {
+            let len = std::fs::metadata(path_dir.path().join(format!("seq-{:06}", i)))
+                .unwrap()
+                .len();
+            let secs = (len & !4095) >> 9;
+
+            assert!(z.wptr == secs, "zone {} {:?}, zone file size {}", i, z, len);
+            // one zone stays open if none of its writes fails
+            assert!(
+                (z.cond == ZONE_COND_EMPTY) == (secs == 0)
+                    && (z.cond == ZONE_COND_FULL) == (secs == ZS * MB),
+                "zone {} {:?}",
+                i,
+                z
+            );
+        }
+        assert!(zones.iter().any(|z| z.wptr > 0));
+
+        // every zone can be reset and written again
+        for z in zones.iter() {
+            assert!(blkzone_mgmt(&ctrl, "reset", z.start), "{:?}", z);
+        }
+        for z in zones.iter().take(4) {
+            assert!(dd_write_dev(&ctrl, "/dev/zero", 1, z.start / MB, 1));
+        }
+        let zones = blkzone_report(&ctrl).unwrap();
+        for (i, z) in zones.iter().enumerate() {
+            let wptr = if i < 4 { MB } else { 0 };
+            assert!(z.wptr == wptr, "zone {} {:?}", i, z);
+        }
+
+        drop(expect);
+        run_rublk_del_dev(ctrl, false);
+    }
+
     #[test]
     fn test_ublk_zoned_unaligned_zone_file() {
         if !support_ublk() {
