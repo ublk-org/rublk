@@ -20,9 +20,9 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup update ${{ matrix.toolchain }} && rustup default ${{ matrix.toolchain }}
       - run: RUSTFLAGS="--cfg=io_uring_skip_arch_check" cargo build --verbose --features compress
-      - run: RUSTFLAGS="--cfg=io_uring_skip_arch_check" cargo build --verbose --features smol-rt
+      - run: RUSTFLAGS="--cfg=io_uring_skip_arch_check" cargo build --verbose --no-default-features --features vram
       # the executor's unit tests need no ublk device or root
-      - run: RUSTFLAGS="--cfg=io_uring_skip_arch_check" cargo test --verbose --features smol-rt --bin rublk
+      - run: RUSTFLAGS="--cfg=io_uring_skip_arch_check" cargo test --verbose --bin rublk
 
   build_i686:
     name: build rust i686
@@ -41,4 +41,4 @@ jobs:
           sudo apt-get install -y g++-multilib gcc-multilib build-essential pkg-config libclang-dev
       - run: rustup update ${{ matrix.toolchain }} && rustup default ${{ matrix.toolchain }} && rustup target add i686-unknown-linux-gnu
       - run: RUSTFLAGS="--cfg=io_uring_skip_arch_check" cargo build --verbose --target i686-unknown-linux-gnu --features compress
-      - run: RUSTFLAGS="--cfg=io_uring_skip_arch_check" cargo build --verbose --target i686-unknown-linux-gnu --features smol-rt
+      - run: RUSTFLAGS="--cfg=io_uring_skip_arch_check" cargo build --verbose --target i686-unknown-linux-gnu --no-default-features --features vram

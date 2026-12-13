@@ -42,7 +42,7 @@ opencl3 = { version = "0.12", optional = true }
 smol = { version = "2.0.2", optional = true }
 
 [features]
-default = ["vram"]
+default = ["vram", "smol-rt"]
 compress = ["rocksdb", "bincode"]
 vram = ["opencl3"]
 smol-rt = ["dep:smol"]
