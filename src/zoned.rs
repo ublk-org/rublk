@@ -1040,9 +1040,9 @@ fn handle_report_zones(
     let blkz_sz = core::mem::size_of::<libublk::sys::blk_zone>() as u32;
 
     // USER_COPY is enabled, so we have to allocate buffer for report_zones
-    // and it has to be zeroed, since not all fields of `blk_zone` are filled
-    let mut buf = IoBuf::<u8>::new((blkz_sz * zones) as usize);
-    buf.zero_buf();
+    // and it has to be zeroed, since not all fields of `blk_zone` are filled.
+    // IoBuf::new() returns zeroed memory.
+    let buf = IoBuf::<u8>::new((blkz_sz * zones) as usize);
     let buf_addr = buf.as_mut_ptr();
     let mut off = buf_addr as u64;
 
@@ -1119,12 +1119,12 @@ fn handle_read_copy(
     zero: bool,
 ) -> anyhow::Result<i32> {
     let res = unsafe {
-        // make sure data is zeroed for reset zone
+        // make sure data is zeroed for reset zone: IoBuf::new() returns
+        // zeroed memory
         if zero {
             let buf = IoBuf::<u8>::new(bytes);
-            let mut _addr = buf.as_mut_ptr() as *mut c_void;
+            let _addr = buf.as_mut_ptr() as *mut c_void;
 
-            memset(_addr, 0, bytes);
             pwrite(fd, _addr, bytes, offset.try_into().unwrap()) as i32
         } else {
             //write data to /dev/ublkcN from our ram directly
@@ -1155,7 +1155,13 @@ async fn handle_read(
 
     if !tgt.ram_backed() {
         let zfd = tgt.get_zone_fd(iod.start_sector);
-        let buf = IoBuf::<u8>::new(bytes);
+        // This buffer is allocated for every read, so skip zeroing it.
+        //
+        // SAFETY: every byte is written before the buffer is copied to the
+        // request: the loop below reads the first `done` bytes (`limit` at
+        // most) from the zone file, and the rest up to `bytes` is zeroed
+        // right after it. An error returns before anything is copied out.
+        let buf = unsafe { IoBuf::<u8>::new_uninit(bytes) };
         let buf_addr = buf.as_mut_ptr() as *mut c_void;
         let zf_offset = (iod.start_sector << 9) & (tgt.cfg.zone_size - 1);
 
@@ -1169,7 +1175,12 @@ async fn handle_read(
         // And nothing is valid behind the write pointer of sequential
         // zone, even though the zone file may hold partial data left by
         // one failed write there.
-        let limit = {
+        //
+        // Nothing is read from one empty zone, so the whole buffer is
+        // zeroed below.
+        let limit = if cond == BLK_ZONE_COND_EMPTY {
+            0
+        } else {
             let z = tgt.get_zone(iod.start_sector);
 
             if z.r#type == BLK_ZONE_TYPE_CONVENTIONAL {
@@ -1206,8 +1217,9 @@ async fn handle_read(
         if done < bytes {
             unsafe { memset(buf_addr.add(done), 0, bytes - done) };
         }
-        //write data from temp buffer to ublkc request
-        handle_read_copy(fd, bytes, offset, buf_addr, cond == BLK_ZONE_COND_EMPTY)
+        //write data from temp buffer to ublkc request, and it is zeroed
+        //already for one empty zone, so no another zeroed buffer is needed
+        handle_read_copy(fd, bytes, offset, buf_addr, false)
     } else {
         let off = iod.start_sector << 9;
         let addr = (tgt.start + off) as *mut c_void;
@@ -1260,7 +1272,11 @@ async fn handle_plain_write(
 
     let res = if !tgt.ram_backed() {
         let zfd = tgt.get_zone_fd(start_sector);
-        let buf = IoBuf::<u8>::new(bytes);
+        // This buffer is allocated for every write, so skip zeroing it.
+        //
+        // SAFETY: read_write_data() fills all `bytes` from the request or
+        // fails, and nothing is written to the zone file after a failure.
+        let buf = unsafe { IoBuf::<u8>::new_uninit(bytes) };
         let buf_addr = buf.as_mut_ptr() as *mut c_void;
         let zf_offset = (start_sector << 9) & (tgt.cfg.zone_size - 1);
 
