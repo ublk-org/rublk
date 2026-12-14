@@ -1395,7 +1395,13 @@ async fn handle_write(
     }
 
     let res = handle_plain_write(tgt, q, tag, sector, iod.nr_sectors).await?;
-    if wp == zone_end {
+    // Only the write which reaches zone capacity successfully makes the zone
+    // full. A failed one leaves the zone open and active, and the zone is
+    // updated from its zone file before it is used again.
+    //
+    // Ram-backed zoned has no zone file, and its write pointer in memory
+    // isn't moved back after any failure, so the zone becomes full anyway.
+    if wp == zone_end && (res >= 0 || tgt.ram_backed()) {
         let mut zs = z.get_stat_mut();
 
         // The zone isn't locked when this write is in progress, so it may

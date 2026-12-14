@@ -191,6 +191,24 @@ mod zoned {
         }
     }
 
+    /// Unmount the directory when it is dropped, and it is used for the
+    /// file system holding zone files too, which may not be closed yet
+    /// after deleting device.
+    struct Umount<'a>(&'a str);
+    impl Drop for Umount<'_> {
+        fn drop(&mut self) {
+            for _ in 0..20 {
+                let res = Command::new("umount").arg(self.0).status();
+                if res.map(|s| s.success()).unwrap_or(false) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            println!("can't unmount {}, detach it", self.0);
+            let _ = Command::new("umount").args(["-l", self.0]).status();
+        }
+    }
+
     /// Report all zones, and `None` is returned if this `blkzone` is too old
     /// to show zone capacity.
     fn blkzone_report(ctrl: &UblkCtrl) -> Option<Vec<ZoneRep>> {
@@ -934,22 +952,6 @@ mod zoned {
             return;
         }
 
-        struct Tmpfs<'a>(&'a str);
-        impl Drop for Tmpfs<'_> {
-            fn drop(&mut self) {
-                // zone files may not be closed yet after deleting device
-                for _ in 0..20 {
-                    let res = Command::new("umount").arg(self.0).status();
-                    if res.map(|s| s.success()).unwrap_or(false) {
-                        return;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-                println!("can't unmount {}, detach it", self.0);
-                let _ = Command::new("umount").args(["-l", self.0]).status();
-            }
-        }
-
         const MB: u64 = (1 << 20) >> 9; // sectors
         const ZS: u64 = 4; // MiB
         let path_dir = tempfile::TempDir::new().unwrap();
@@ -965,7 +967,7 @@ mod zoned {
             println!("SKIP: can't mount tmpfs on {}", path_str);
             return;
         }
-        let _tmpfs = Tmpfs(&path_str);
+        let _tmpfs = Umount(&path_str);
 
         const TEST: &str = "zoned_enospc";
         let size = (4 * ZS).to_string();
@@ -1154,6 +1156,108 @@ mod zoned {
         let z = blkzone_report(&ctrl).unwrap().remove(0);
         assert!(z.wptr == 32, "{:?}", z);
 
+        run_rublk_del_dev(ctrl, false);
+    }
+
+    /// Fill up the file system of `dir`, and return the file taking the
+    /// space, which is freed by removing this file.
+    fn fill_fs(dir: &str) -> std::path::PathBuf {
+        let filler = std::path::Path::new(dir).join("filler");
+        let res = Command::new("dd")
+            .args(["if=/dev/zero", "bs=64K"])
+            .arg(format!("of={}", filler.display()))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        // it ends with ENOSPC
+        assert!(!res.success());
+        filler
+    }
+
+    /// The write which reaches zone capacity doesn't make the zone full if
+    /// it fails, such as when the file system of zone files is full: the
+    /// zone is still active, so no other zone can be opened beyond max
+    /// active zones.
+    #[test]
+    fn test_ublk_zoned_enospc_zone_end() {
+        if !support_ublk() {
+            return;
+        }
+        if !support_zoned() {
+            return;
+        }
+        if !has_blkzone() {
+            return;
+        }
+
+        const MB: u64 = (1 << 20) >> 9; // sectors
+        const ZS: u64 = 4; // MiB
+        let path_dir = tempfile::TempDir::new().unwrap();
+        let path_str = path_dir.path().to_string_lossy().to_string();
+
+        let mounted = Command::new("mount")
+            .args(["-t", "tmpfs", "-o", "size=8m", "tmpfs", &path_str])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !mounted {
+            println!("SKIP: can't mount tmpfs on {}", path_str);
+            return;
+        }
+        let _tmpfs = Umount(&path_str);
+
+        const TEST: &str = "zoned_enospc_zone_end";
+        let size = (4 * ZS).to_string();
+        // Zone files are preallocated 1MiB at a time, and each 1MiB write is
+        // one io, so the last write of one zone needs new space.
+        let mut cmdline = ["add", "zoned", "--zone-size", "4", "--conv-zones", "0"].to_vec();
+        cmdline.extend(["--pre-alloc-size", "1", "--io-buf-size", "1MiB"]);
+        cmdline.extend(["--max-active-zones", "1"]);
+        cmdline.extend(["--size", &size, "--path", &path_str]);
+        let id = run_rublk_add_dev_id(cmdline);
+        // dropped before `_tmpfs`, and created before anything may panic
+        let _del = DelOnPanic(id.to_string());
+        let ctrl = wait_dev_live(id);
+        if blkzone_report(&ctrl).is_none() {
+            run_rublk_del_dev(ctrl, false);
+            return;
+        }
+        let expect = ExpectIoErrors::new(TEST, &ctrl);
+
+        // zone 0 is written except for its last 1MiB, then the file system
+        // becomes full, and the last write of zone 0 fails
+        assert!(dd_write_dev(&ctrl, "/dev/zero", 1, 0, ZS - 1));
+        let filler = fill_fs(&path_str);
+        assert!(!dd_write_dev(&ctrl, "/dev/zero", 1, ZS - 1, 1));
+
+        // zone 0 is still active after space is freed, so zone 1 can't be
+        // opened
+        std::fs::remove_file(filler).unwrap();
+        assert!(!dd_write_dev(&ctrl, "/dev/zero", 1, ZS, 1));
+
+        let zones = blkzone_report(&ctrl).unwrap();
+        let len = std::fs::metadata(path_dir.path().join("seq-000000"))
+            .unwrap()
+            .len();
+        assert!(
+            zones[0].cond == ZONE_COND_CLOSED
+                && zones[0].wptr == len >> 9
+                && zones[0].wptr < ZS * MB,
+            "{:?}, zone file size {}",
+            zones[0],
+            len
+        );
+        assert!(zones[1].cond == ZONE_COND_EMPTY, "{:?}", zones[1]);
+
+        // zone 1 can be opened after zone 0 is finished
+        assert!(blkzone_mgmt(&ctrl, "finish", 0));
+        assert!(dd_write_dev(&ctrl, "/dev/zero", 1, ZS, 1));
+        let zones = blkzone_report(&ctrl).unwrap();
+        assert!(zones[0].cond == ZONE_COND_FULL, "{:?}", zones[0]);
+        assert!(zones[1].cond == ZONE_COND_IMP_OPEN, "{:?}", zones[1]);
+
+        drop(expect);
         run_rublk_del_dev(ctrl, false);
     }
 
