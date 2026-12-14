@@ -14,7 +14,7 @@ mod null {
         let ctrl = run_rublk_add_dev(cmd_line);
         read_ublk_disk(&ctrl);
         check_block_size(&ctrl, bs);
-        run_rublk_del_dev(ctrl, aa);
+        run_rublk_del_dev(ctrl, aa && support_del_dev_async());
     }
     #[test]
     fn test_ublk_add_del_null() {
@@ -66,5 +66,28 @@ mod null {
         assert!(res.success());
 
         run_rublk_del_dev(ctrl, false);
+    }
+
+    fn __test_ublk_null_shmem_zc(htlb: &HugetlbFile, extra: &[&str]) {
+        let htlb_path = htlb.path_str();
+        let mut cmd_line = ["add", "null", "--shmem-zc", "--htlb", &htlb_path].to_vec();
+        cmd_line.extend_from_slice(extra);
+        let ctrl = run_rublk_add_dev(cmd_line);
+        shmem_zc_io_check(&ctrl, htlb, false);
+        shmem_zc_fio(&ctrl, htlb, false);
+        run_rublk_del_dev(ctrl, false);
+    }
+
+    #[test]
+    fn test_ublk_null_shmem_zc() {
+        if !support_ublk() || !support_shmem_zc() {
+            return;
+        }
+        let Some(htlb) = HugetlbFile::new(8) else {
+            return;
+        };
+        __test_ublk_null_shmem_zc(&htlb, &[]);
+        __test_ublk_null_shmem_zc(&htlb, &["-a"]);
+        __test_ublk_null_shmem_zc(&htlb, &["-a", "-z"]);
     }
 }

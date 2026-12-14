@@ -237,6 +237,23 @@ pub fn write_ublk_disk(ctrl: &UblkCtrl, bs: u32, size: usize) {
     assert!(out.status.success() == true);
 }
 
+/// O_DIRECT + O_DSYNC writes: the block layer issues each as a FUA
+/// write when the device advertises FUA, so this drives the
+/// UBLK_IO_F_FUA -> RWF_DSYNC passthrough of the loop target.
+pub fn write_ublk_disk_dsync(ctrl: &UblkCtrl) {
+    let dev_path = ctrl.get_bdev_path();
+    let arg_list = [
+        "if=/dev/zero".to_string(),
+        format!("of={}", dev_path),
+        "bs=4096".to_string(),
+        "count=256".to_string(),
+        "oflag=direct,dsync".to_string(),
+    ];
+    let out = Command::new("dd").args(arg_list).output().unwrap();
+
+    assert!(out.status.success() == true);
+}
+
 pub fn create_file_with_size(p: &Path, size: u64) -> std::io::Result<()> {
     // Open the file for writing. This will create the file if it doesn't exist.
     let file = File::create(p)?;
@@ -414,6 +431,273 @@ pub fn run_rublk_del_dev(ctrl: UblkCtrl, async_del: bool) {
         para.push("--async");
     }
     let _ = run_rublk_cmd(para.to_vec(), 0);
+}
+
+/// hugetlb setup touches global state (nr_hugepages); one test at a time.
+static HUGETLB_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub fn support_shmem_zc() -> bool {
+    if UblkCtrl::get_features().unwrap_or_default() & sys::UBLK_F_SHMEM_ZC as u64 == 0 {
+        return false;
+    }
+    libublk::ctrl::UblkCtrlBuilder::default()
+        .name("shmem_zc_test")
+        .depth(4)
+        .nr_queues(1)
+        .id(-1)
+        .ctrl_flags(sys::UBLK_F_SHMEM_ZC.into())
+        .dev_flags(libublk::UblkFlags::UBLK_DEV_F_ADD_DEV)
+        .build()
+        .is_ok()
+}
+
+/// A file on a private hugetlbfs mount, with the hugepages it needs
+/// reserved; everything is torn down (file, mount, reservation) on drop.
+pub struct HugetlbFile {
+    _guard: std::sync::MutexGuard<'static, ()>,
+    mnt: tempfile::TempDir,
+    path: std::path::PathBuf,
+    size: usize,
+    prev_nr_hugepages: String,
+}
+
+impl HugetlbFile {
+    const CTL: &'static str = "/proc/sys/vm/nr_hugepages";
+
+    /// `None` (with a message) when hugepages cannot be had here.
+    pub fn new(pages: usize) -> Option<Self> {
+        let guard = HUGETLB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let kb: usize = meminfo
+            .lines()
+            .find(|l| l.starts_with("Hugepagesize:"))?
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok()?;
+        let size = pages * (kb << 10);
+
+        let mnt = tempfile::TempDir::new().ok()?;
+        let prev = std::fs::read_to_string(Self::CTL).ok()?;
+        let have: usize = prev.trim().parse().ok()?;
+        std::fs::write(Self::CTL, format!("{}\n", have.max(pages))).ok()?;
+        let mounted = Command::new("mount")
+            .args(["-t", "hugetlbfs", "none"])
+            .arg(mnt.path())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !mounted {
+            let _ = std::fs::write(Self::CTL, &prev);
+            eprintln!("skipping: cannot mount hugetlbfs");
+            return None;
+        }
+        // from here on Drop undoes the mount and the reservation
+        let this = Self {
+            _guard: guard,
+            path: mnt.path().join("ublk_shmem_buf"),
+            mnt,
+            size,
+            prev_nr_hugepages: prev,
+        };
+
+        // fallocate takes the pages from the pool right away, so a
+        // pool that is too small (or held by someone else) shows up
+        // here as a skip rather than as a failed mmap in the daemon
+        use std::os::fd::AsRawFd;
+        let file = std::fs::File::create(&this.path).ok()?;
+        if unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, size as libc::off_t) } != 0 {
+            eprintln!(
+                "skipping: cannot reserve {} hugepages: {}",
+                pages,
+                std::io::Error::last_os_error()
+            );
+            return None;
+        }
+        Some(this)
+    }
+
+    pub fn path_str(&self) -> String {
+        self.path.to_string_lossy().to_string()
+    }
+}
+
+impl Drop for HugetlbFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        let _ = Command::new("umount")
+            .arg(self.mnt.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = std::fs::write(Self::CTL, &self.prev_nr_hugepages);
+    }
+}
+
+/// O_DIRECT IO on the device issued straight from the hugetlbfs file the
+/// daemon registered -- the same pages, so the driver's match fires --
+/// cross-checked against IO through an ordinary heap buffer.
+/// `verify` is false for targets that do not keep data (null).
+pub fn shmem_zc_io_check(ctrl: &UblkCtrl, htlb: &HugetlbFile, verify: bool) {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&htlb.path)
+        .unwrap();
+    let shmem = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            htlb.size,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED | libc::MAP_POPULATE,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    assert_ne!(
+        shmem,
+        libc::MAP_FAILED,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    let shmem = shmem as *mut u8;
+
+    let bdev = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(ctrl.get_bdev_path())
+        .unwrap();
+    let fd = bdev.as_raw_fd();
+    let pwrite = |buf: *const u8, len: usize, off: u64| {
+        let n = unsafe { libc::pwrite(fd, buf as *const _, len, off as libc::off_t) };
+        assert_eq!(
+            n as usize,
+            len,
+            "pwrite: {}",
+            std::io::Error::last_os_error()
+        );
+    };
+    let pread = |buf: *mut u8, len: usize, off: u64| {
+        let n = unsafe { libc::pread(fd, buf as *mut _, len, off as libc::off_t) };
+        assert_eq!(
+            n as usize,
+            len,
+            "pread: {}",
+            std::io::Error::last_os_error()
+        );
+    };
+    let fill = |buf: *mut u8, len: usize, seed: u8| {
+        for i in 0..len {
+            unsafe { *buf.add(i) = seed.wrapping_add((i / 512) as u8) ^ (i as u8) };
+        }
+    };
+    let equal = |a: *const u8, b: *const u8, len: usize| unsafe {
+        !verify || std::slice::from_raw_parts(a, len) == std::slice::from_raw_parts(b, len)
+    };
+
+    let io_len = 256_usize << 10;
+    assert!(htlb.size >= 4 * io_len);
+    let heap = libublk::helpers::IoBuf::<u8>::new(io_len);
+    let heap_ptr = heap.as_mut_ptr();
+    let zc_a = unsafe { shmem.add(4096) };
+    let zc_b = unsafe { shmem.add(htlb.size - io_len) };
+
+    // shmem -> device -> heap
+    fill(zc_a, io_len, 0x11);
+    pwrite(zc_a, io_len, 1 << 20);
+    fill(heap_ptr, io_len, 0);
+    pread(heap_ptr, io_len, 1 << 20);
+    assert!(equal(zc_a, heap_ptr, io_len));
+
+    // heap -> device -> shmem
+    fill(heap_ptr, io_len, 0x77);
+    pwrite(heap_ptr, io_len, 8 << 20);
+    fill(zc_b, io_len, 0);
+    pread(zc_b, io_len, 8 << 20);
+    assert!(equal(heap_ptr, zc_b, io_len));
+
+    // shmem -> device -> shmem, 4k at a time
+    for i in 0..8_u64 {
+        let p = unsafe { zc_a.add(i as usize * 4096) };
+        fill(p, 4096, 0xa0 + i as u8);
+        pwrite(p, 4096, (16 << 20) + i * 4096);
+    }
+    pread(zc_b, 8 * 4096, 16 << 20);
+    assert!(equal(zc_a, zc_b, 8 * 4096));
+
+    unsafe { libc::munmap(shmem as *mut _, htlb.size) };
+}
+
+/// fio over the same hugetlbfs file (`--mem=mmaphuge`): a short randrw
+/// burst, then a write/verify pass when the target keeps data.
+pub fn shmem_zc_fio(ctrl: &UblkCtrl, htlb: &HugetlbFile, verify: bool) {
+    if !has_fio() {
+        return;
+    }
+    let dev = ctrl.get_bdev_path();
+    let mem = format!("--mem=mmaphuge:{}", htlb.path_str());
+    let common = [
+        "--ioengine=libaio",
+        "--direct=1",
+        "--bs=4k",
+        "--iodepth=32",
+        "--numjobs=1",
+        "--size=16M",
+    ];
+    let run = |args: &[&str]| {
+        let status = Command::new("fio")
+            .args(common)
+            .arg(&mem)
+            .arg(format!("--filename={}", dev))
+            .args(args)
+            .stdout(Stdio::null())
+            .status()
+            .expect("run fio");
+        assert!(status.success(), "fio {:?} failed", args);
+    };
+    run(&[
+        "--name=randrw",
+        "--rw=randrw",
+        "--runtime=2",
+        "--time_based",
+    ]);
+    if verify {
+        run(&[
+            "--name=write",
+            "--rw=write",
+            "--verify=crc32c",
+            "--do_verify=0",
+        ]);
+        run(&[
+            "--name=verify",
+            "--rw=read",
+            "--verify=crc32c",
+            "--verify_only",
+        ]);
+    }
+}
+
+/// DEL_DEV_ASYNC arrived in Linux 6.8; older kernels answer it with
+/// EOPNOTSUPP (ENOTSUPP in-kernel). Probe with a throwaway
+/// control-only device: on success the probe deleted it, otherwise
+/// the handle's drop does.
+pub fn support_del_dev_async() -> bool {
+    let ctrl = libublk::ctrl::UblkCtrlBuilder::default()
+        .name("del_async_probe")
+        .depth(4)
+        .nr_queues(1)
+        .id(-1)
+        .dev_flags(libublk::UblkFlags::UBLK_DEV_F_ADD_DEV)
+        .build()
+        .unwrap();
+    match ctrl.del_dev_async() {
+        Ok(_) => true,
+        Err(libublk::UblkError::UringIOError(e)) if e == -libc::EOPNOTSUPP || e == -524 => false,
+        Err(e) => panic!("DEL_DEV_ASYNC probe failed: {:?}", e),
+    }
 }
 
 /// Write `count` blocks of `bs_mb` MiB from `src` to the offset of `seek_mb` MiB

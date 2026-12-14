@@ -1,6 +1,6 @@
 # rublk
 
-[![License: GPL v2](https://img.shields.io/badge/License-GPL_v2-blue.svg)] (https://github.com/ming1/rublk/blob/master/COPYING)
+[![License: GPL v2](https://img.shields.io/badge/License-GPL_v2-blue.svg)](https://github.com/ublk-org/rublk/blob/main/COPYING)
 
 Rust ublk generic target implementation, which depends on `libublk`[^1],
 which talks with linux `ublk driver`[^2] for building and exposing standard
@@ -52,17 +52,43 @@ Adds ublk target
 Usage: rublk add <COMMAND>
 
 Commands:
-  loop   Add loop target
-  null   Add null target
-  zoned  Add zoned target, supported since v6.6
-  qcow2  Add qcow2 target
-  compress  Add RocksDB based compression target
-  vram   Add vram target (GPU memory block device)
-  help   Print this message or the help of the given subcommand(s)
+  loop      Add loop target
+  null      Add null target
+  zoned     Add zoned target, supported since linux kernel v6.6
+  qcow2     Add qcow2 target
+  nbd       Add nbd (network block device) client target
+  compress  Add compress target
+  vram      Add vram target (GPU memory block device)
+  help      Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
 ```
+
+## Targets
+
+| target   | backing                                   | notes                                         |
+|----------|-------------------------------------------|-----------------------------------------------|
+| loop     | file or block device                      | `-z` zero copy, `--shmem-zc`                  |
+| null     | none                                      | `-z` zero copy, `--shmem-zc`                  |
+| zoned    | ram, or files under `--path`              | emulated zoned device                         |
+| qcow2    | qcow2 image                               |                                               |
+| nbd      | NBD server over TCP or a unix socket      | `-z` zero copy, `--send-zc`, `--shmem-zc`     |
+| compress | RocksDB directory                         | needs the `compress` cargo feature            |
+| vram     | GPU memory via OpenCL                     | `vram` cargo feature, on by default           |
+
+`rublk add <target> --help` lists the options of one target.
+
+## Cargo features
+
+- `vram` (default): the GPU memory target, links `opencl3`.
+- `smol-rt` (default): run the queue tasks on a smol executor. Without it
+  rublk runs on libublk's built-in Tokio runtime:
+  `cargo build --no-default-features --features vram`.
+- `compress`: the RocksDB based compress target. It builds the bundled
+  RocksDB, so it needs a C++ toolchain and libclang.
+
+rublk 0.3 depends on libublk 0.5 and needs Rust 1.88 or newer.
 
 ## License
 

@@ -1,6 +1,7 @@
 #![allow(non_snake_case)]
 
 use libublk::helpers::IoBuf;
+use libublk::ops::{self, TgtFd};
 use libublk::sys::ublksrv_io_desc;
 use libublk::sys::{
     BLK_ZONE_COND_CLOSED, BLK_ZONE_COND_EMPTY, BLK_ZONE_COND_EXP_OPEN, BLK_ZONE_COND_FULL,
@@ -12,12 +13,10 @@ use libublk::sys::{
     UBLK_IO_OP_ZONE_APPEND, UBLK_IO_OP_ZONE_CLOSE, UBLK_IO_OP_ZONE_FINISH, UBLK_IO_OP_ZONE_OPEN,
     UBLK_IO_OP_ZONE_RESET, UBLK_IO_OP_ZONE_RESET_ALL,
 };
-use libublk::wait_and_handle_io_events;
 use libublk::{ctrl::UblkCtrl, io::BufDesc, io::UblkDev, io::UblkIOCtx, io::UblkQueue, UblkError};
 
 use anyhow::bail;
 use bitflags::bitflags;
-use io_uring::{opcode, types};
 use libc::{c_void, memset, pread, pwrite};
 use log::trace;
 use nix::sys::eventfd::{EfdFlags, EventFd};
@@ -764,7 +763,7 @@ impl ZonedTgt {
         }
     }
 
-    async fn back_file_preallocate(&self, q: &UblkQueue<'_>, sector: u64, nr_sects: u32) {
+    async fn back_file_preallocate(&self, sector: u64, nr_sects: u32) {
         let zfd = self.get_zone_fd(sector);
         let zsize = self.cfg.zone_size;
         let za_size = self.cfg.pre_alloc_size;
@@ -779,11 +778,9 @@ impl ZonedTgt {
         }
 
         let sz = za_end - za_start;
-        let sqe = opcode::Fallocate::new(types::Fd(zfd), sz)
-            .offset(za_start)
-            .mode(libc::FALLOC_FL_KEEP_SIZE)
-            .build();
-        let _ = q.ublk_submit_sqe(sqe).await;
+        if let Ok(op) = ops::fallocate(TgtFd::Raw(zfd), libc::FALLOC_FL_KEEP_SIZE, za_start, sz) {
+            let _ = op.await;
+        }
     }
 
     fn close_imp_open_zone(&self) -> anyhow::Result<()> {
@@ -1043,9 +1040,9 @@ fn handle_report_zones(
     let blkz_sz = core::mem::size_of::<libublk::sys::blk_zone>() as u32;
 
     // USER_COPY is enabled, so we have to allocate buffer for report_zones
-    // and it has to be zeroed, since not all fields of `blk_zone` are filled
-    let mut buf = IoBuf::<u8>::new((blkz_sz * zones) as usize);
-    buf.zero_buf();
+    // and it has to be zeroed, since not all fields of `blk_zone` are filled.
+    // IoBuf::new() returns zeroed memory.
+    let buf = IoBuf::<u8>::new((blkz_sz * zones) as usize);
     let buf_addr = buf.as_mut_ptr();
     let mut off = buf_addr as u64;
 
@@ -1073,7 +1070,7 @@ fn handle_report_zones(
         let offset = UblkIOCtx::ublk_user_copy_pos(q.get_qid(), tag, 0);
 
         libc::pwrite(
-            q.dev.tgt.fds[0],
+            q.dev().tgt.fds()[0],
             buf_addr as *const libc::c_void,
             dsize.try_into().unwrap(),
             offset.try_into().unwrap(),
@@ -1122,12 +1119,12 @@ fn handle_read_copy(
     zero: bool,
 ) -> anyhow::Result<i32> {
     let res = unsafe {
-        // make sure data is zeroed for reset zone
+        // make sure data is zeroed for reset zone: IoBuf::new() returns
+        // zeroed memory
         if zero {
             let buf = IoBuf::<u8>::new(bytes);
-            let mut _addr = buf.as_mut_ptr() as *mut c_void;
+            let _addr = buf.as_mut_ptr() as *mut c_void;
 
-            memset(_addr, 0, bytes);
             pwrite(fd, _addr, bytes, offset.try_into().unwrap()) as i32
         } else {
             //write data to /dev/ublkcN from our ram directly
@@ -1143,7 +1140,7 @@ fn handle_read_copy(
 
 async fn handle_read(
     tgt: &ZonedTgt,
-    q: &UblkQueue<'_>,
+    q: &UblkQueue,
     tag: u16,
     iod: &ublksrv_io_desc,
 ) -> anyhow::Result<i32> {
@@ -1154,11 +1151,17 @@ async fn handle_read(
 
     let bytes = (iod.nr_sectors << 9) as usize;
     let offset = UblkIOCtx::ublk_user_copy_pos(q.get_qid(), tag, 0);
-    let fd = q.dev.tgt.fds[0];
+    let fd = q.dev().tgt.fds()[0];
 
     if !tgt.ram_backed() {
         let zfd = tgt.get_zone_fd(iod.start_sector);
-        let buf = IoBuf::<u8>::new(bytes);
+        // This buffer is allocated for every read, so skip zeroing it.
+        //
+        // SAFETY: every byte is written before the buffer is copied to the
+        // request: the loop below reads the first `done` bytes (`limit` at
+        // most) from the zone file, and the rest up to `bytes` is zeroed
+        // right after it. An error returns before anything is copied out.
+        let buf = unsafe { IoBuf::<u8>::new_uninit(bytes) };
         let buf_addr = buf.as_mut_ptr() as *mut c_void;
         let zf_offset = (iod.start_sector << 9) & (tgt.cfg.zone_size - 1);
 
@@ -1172,7 +1175,12 @@ async fn handle_read(
         // And nothing is valid behind the write pointer of sequential
         // zone, even though the zone file may hold partial data left by
         // one failed write there.
-        let limit = {
+        //
+        // Nothing is read from one empty zone, so the whole buffer is
+        // zeroed below.
+        let limit = if cond == BLK_ZONE_COND_EMPTY {
+            0
+        } else {
             let z = tgt.get_zone(iod.start_sector);
 
             if z.r#type == BLK_ZONE_TYPE_CONVENTIONAL {
@@ -1184,14 +1192,18 @@ async fn handle_read(
         };
         let mut done = 0_usize;
         while done < limit {
-            let sqe = opcode::Read::new(
-                types::Fd(zfd),
-                unsafe { (buf_addr as *mut u8).add(done) },
-                (limit - done) as u32,
-            )
-            .offset(zf_offset + done as u64)
-            .build();
-            let res = q.ublk_submit_sqe(sqe).await;
+            // SAFETY: `buf` outlives the await below
+            let res = match unsafe {
+                ops::read_at_raw(
+                    TgtFd::Raw(zfd),
+                    (buf_addr as *mut u8).add(done),
+                    (limit - done) as u32,
+                    zf_offset + done as u64,
+                )
+            } {
+                Ok(op) => op.await,
+                Err(e) => e.errno(),
+            };
             if res < 0 {
                 return Err(anyhow::anyhow!("io uring read failure {}", res));
             }
@@ -1205,8 +1217,9 @@ async fn handle_read(
         if done < bytes {
             unsafe { memset(buf_addr.add(done), 0, bytes - done) };
         }
-        //write data from temp buffer to ublkc request
-        handle_read_copy(fd, bytes, offset, buf_addr, cond == BLK_ZONE_COND_EMPTY)
+        //write data from temp buffer to ublkc request, and it is zeroed
+        //already for one empty zone, so no another zeroed buffer is needed
+        handle_read_copy(fd, bytes, offset, buf_addr, false)
     } else {
         let off = iod.start_sector << 9;
         let addr = (tgt.start + off) as *mut c_void;
@@ -1248,18 +1261,22 @@ fn zone_write_error(err: i32) -> i32 {
 
 async fn handle_plain_write(
     tgt: &ZonedTgt,
-    q: &UblkQueue<'_>,
+    q: &UblkQueue,
     tag: u16,
     start_sector: u64,
     nr_sectors: u32,
 ) -> anyhow::Result<i32> {
     let bytes = (nr_sectors << 9) as usize;
     let offset = UblkIOCtx::ublk_user_copy_pos(q.get_qid(), tag, 0);
-    let fd = q.dev.tgt.fds[0];
+    let fd = q.dev().tgt.fds()[0];
 
     let res = if !tgt.ram_backed() {
         let zfd = tgt.get_zone_fd(start_sector);
-        let buf = IoBuf::<u8>::new(bytes);
+        // This buffer is allocated for every write, so skip zeroing it.
+        //
+        // SAFETY: read_write_data() fills all `bytes` from the request or
+        // fails, and nothing is written to the zone file after a failure.
+        let buf = unsafe { IoBuf::<u8>::new_uninit(bytes) };
         let buf_addr = buf.as_mut_ptr() as *mut c_void;
         let zf_offset = (start_sector << 9) & (tgt.cfg.zone_size - 1);
 
@@ -1273,14 +1290,18 @@ async fn handle_plain_write(
         // completion of a zoned write isn't handled as such.
         let mut done = 0;
         while done < bytes {
-            let sqe = opcode::Write::new(
-                types::Fd(zfd),
-                unsafe { (buf_addr as *const u8).add(done) },
-                (bytes - done) as u32,
-            )
-            .offset(zf_offset + done as u64)
-            .build();
-            let res = q.ublk_submit_sqe(sqe).await;
+            // SAFETY: `buf` outlives the await below
+            let res = match unsafe {
+                ops::write_at_raw(
+                    TgtFd::Raw(zfd),
+                    (buf_addr as *const u8).add(done),
+                    (bytes - done) as u32,
+                    zf_offset + done as u64,
+                )
+            } {
+                Ok(op) => op.await,
+                Err(e) => e.errno(),
+            };
             if res <= 0 {
                 return Ok(if res < 0 { res } else { -libc::EIO });
             }
@@ -1303,7 +1324,7 @@ async fn handle_plain_write(
 
 async fn handle_flush(
     tgt: &ZonedTgt,
-    q: &UblkQueue<'_>,
+    _q: &UblkQueue,
     _tag: u16,
     _iod: &libublk::sys::ublksrv_io_desc,
 ) -> anyhow::Result<i32> {
@@ -1329,8 +1350,12 @@ async fn handle_flush(
     };
 
     let mut buf = [0u8; 8];
-    let sqe = opcode::Read::new(types::Fd(efd.as_raw_fd()), buf.as_mut_ptr(), 8).build();
-    let res = q.ublk_submit_sqe(sqe).await;
+    // SAFETY: `buf` outlives the await below
+    let res = match unsafe { ops::read_at_raw(TgtFd::Raw(efd.as_raw_fd()), buf.as_mut_ptr(), 8, 0) }
+    {
+        Ok(op) => op.await,
+        Err(e) => e.errno(),
+    };
 
     if res != 8 {
         return Err(anyhow::anyhow!("fail to read flush eventfd {}", res));
@@ -1343,7 +1368,7 @@ async fn handle_flush(
 
 async fn handle_write(
     tgt: &ZonedTgt,
-    q: &UblkQueue<'_>,
+    q: &UblkQueue,
     tag: u16,
     iod: &libublk::sys::ublksrv_io_desc,
     append: bool,
@@ -1411,7 +1436,7 @@ async fn handle_write(
 
     // preallocate space for this zone
     if !tgt.ram_backed() {
-        tgt.back_file_preallocate(q, sector, iod.nr_sectors).await;
+        tgt.back_file_preallocate(sector, iod.nr_sectors).await;
     }
 
     let res = handle_plain_write(tgt, q, tag, sector, iod.nr_sectors).await;
@@ -1454,26 +1479,19 @@ async fn handle_write(
 }
 
 async fn handle_queue_tag_async_zoned(
-    q: Rc<UblkQueue<'_>>,
-    ztgt_io: Rc<&Arc<ZonedTgt>>,
+    q: Rc<UblkQueue>,
+    ztgt_io: Arc<ZonedTgt>,
     tag: u16,
 ) -> Result<(), UblkError> {
-    let mut lba = 0_u64;
-    let mut res = 0;
-
     // Submit initial prep command
-    q.submit_io_prep_cmd(tag, BufDesc::ZonedAppendLba(lba), res, None)
+    q.submit_io_prep_cmd(tag, BufDesc::ZonedAppendLba(0))
         .await?;
 
     loop {
-        match zoned_handle_io(&ztgt_io, &q, tag).await {
-            Ok((r, l)) => {
-                res = r;
-                lba = l;
-            }
+        let (res, lba) = match zoned_handle_io(&ztgt_io, &q, tag).await {
+            Ok((r, l)) => (r, l),
             Err(e) => {
-                lba = 0;
-                res = match e.downcast::<ZIOError>() {
+                let res = match e.downcast::<ZIOError>() {
                     Ok(ZIOError::MaxOpenOverflow(_)) => -libc::ETOOMANYREFS,
                     Ok(ZIOError::MaxActiveOverflow(_)) => -libc::EOVERFLOW,
                     Ok(ZIOError::UpdateSeq(_)) => -libc::EIO,
@@ -1484,8 +1502,9 @@ async fn handle_queue_tag_async_zoned(
                         -libc::EIO
                     }
                 };
+                (res, 0)
             }
-        }
+        };
 
         // Submit commit command and get result
         q.submit_io_commit_cmd(tag, BufDesc::ZonedAppendLba(lba), res)
@@ -1493,11 +1512,7 @@ async fn handle_queue_tag_async_zoned(
     }
 }
 
-async fn zoned_handle_io(
-    tgt: &ZonedTgt,
-    q: &UblkQueue<'_>,
-    tag: u16,
-) -> anyhow::Result<(i32, u64)> {
+async fn zoned_handle_io(tgt: &ZonedTgt, q: &UblkQueue, tag: u16) -> anyhow::Result<(i32, u64)> {
     let iod = q.get_iod(tag);
     let mut sector: u64 = 0;
     let bytes;
@@ -1745,7 +1760,6 @@ pub(crate) fn ublk_add_zoned(
         }
     };
     drop(sb_lock);
-    let depth = ctrl.dev_info().queue_depth;
 
     match ctrl.get_driver_features() {
         Some(f) => {
@@ -1756,37 +1770,14 @@ pub(crate) fn ublk_add_zoned(
         _ => return Err(anyhow::anyhow!("zoned isn't supported until v6.6 kernel")),
     }
 
-    let q_handler = move |qid: u16, dev: &UblkDev| {
-        let q_rc = Rc::new(UblkQueue::new(qid, dev).unwrap());
-        let exe_rc = Rc::new(smol::LocalExecutor::new());
-        let exe = exe_rc.clone();
-        let mut f_vec = Vec::new();
-
-        //// `q_handler` closure implements Clone()
-        let ztgt_q = Rc::new(&zoned_tgt);
-
-        for tag in 0..depth {
-            let q = q_rc.clone();
-            let ztgt_io = ztgt_q.clone();
-
-            f_vec.push(exe.spawn(async move {
-                match handle_queue_tag_async_zoned(q, ztgt_io, tag).await {
-                    Err(UblkError::QueueIsDown) | Ok(_) => {}
-                    Err(e) => {
-                        log::error!("handle_queue_tag_async_zoned failed for tag {}: {}", tag, e)
-                    }
-                }
-            }));
+    let q_handler = move |qid: u16, dev: &Arc<UblkDev>| {
+        let ztgt = zoned_tgt.clone();
+        if let Err(e) = crate::Rt::run_io_tasks(dev, qid, move |q, tag| {
+            let ztgt_io = ztgt.clone();
+            async move { handle_queue_tag_async_zoned(q, ztgt_io, tag).await }
+        }) {
+            log::error!("zoned queue {} failed: {}", qid, e);
         }
-
-        smol::block_on(exe_rc.run(async move {
-            let run_ops = || while exe.try_tick() {};
-            let done = || f_vec.iter().all(|task| task.is_finished());
-
-            if let Err(e) = wait_and_handle_io_events(&q_rc, Some(20), run_ops, done).await {
-                log::error!("zoned queue wait_and_handle_io_events failed: {}", e);
-            }
-        }));
     };
 
     let comm = comm_arc.clone();

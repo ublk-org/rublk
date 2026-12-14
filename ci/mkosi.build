@@ -56,7 +56,7 @@ create_rublk_test()
     cargo test -v --no-run
     cd -
 
-    for t in basic null loop qcow2 zoned compress; do
+    for t in basic null loop qcow2 zoned compress nbd; do
         TB=`find $rs_dir/target/debug/deps/ -type f -executable -name "$t-*"`
         ln $TB $rs_dir/target/debug/test-$t
     done

@@ -1,13 +1,15 @@
 [package]
 name = "rublk"
-version = "0.2.20"
+version = "0.3.0"
 edition = "2021"
+rust-version = "1.88"
 description = "Rust ublk generic targets"
 authors = ["Ming Lei <tom.leiming@gmail.com>"]
 readme = "README.md"
 repository = "https://github.com/ublk-org/rublk"
 license = "GPL-2.0-or-later"
 keywords = ["ublk", "io_uring", "userspace", "block", "storage"]
+exclude = [".github/", ".cargo/", "ci/", "docs/superpowers/", "CLAUDE.md", "*~"]
 publish = true
 
 [badges]
@@ -17,7 +19,7 @@ maintenance = { status = "actively-developed" }
 
 [dependencies]
 qcow2-rs = "0.1"
-libublk = "0.4.8"
+libublk = "0.5"
 clap = { version = "4.3", features = ["derive"] }
 clap_derive = "4.3"
 libc = "0.2"
@@ -31,8 +33,7 @@ daemonize = "0.5"
 nix = { version = "0.30", features = ["mman", "ioctl", "event"] }
 io-uring = "0.7.12"
 ilog = "1.0.1"
-smol = "2.0.2"
-futures = "0.3.31"
+tokio = { version = "1", features = ["sync"] }
 async-trait = "0.1"
 rustversion = "1.0.14"
 parse-size = "1.1.0"
@@ -40,11 +41,13 @@ bitflags = "2.8"
 rocksdb = { version = "0.24.0", optional = true }
 bincode = { version = "1.3.3", optional = true }
 opencl3 = { version = "0.12", optional = true }
+smol = { version = "2.0.2", optional = true }
 
 [features]
-default = ["vram"]
+default = ["vram", "smol-rt"]
 compress = ["rocksdb", "bincode"]
 vram = ["opencl3"]
+smol-rt = ["dep:smol"]
 
 [dev-dependencies]
 tempfile = "3.6.0"
