@@ -119,7 +119,13 @@ impl UblkExecutor for SmolRuntime {
                 // Idle: park in io_uring_enter until a CQE (or the
                 // reactor's safety timeout) wakes something. A loop that
                 // simply re-enters is naturally live per the reactor docs.
-                let _ = libublk::reactor::wait_and_reap_events();
+                let outcome = libublk::reactor::wait_and_reap_events();
+                // No op on a dead ring completes any more, so nothing
+                // would wake the root: poll it, so that it can see
+                // `reactor::ring_error()` and end.
+                if matches!(outcome, libublk::reactor::ParkOutcome::RingFailed) {
+                    root.0.store(true, Ordering::Release);
+                }
             }
         })
     }
