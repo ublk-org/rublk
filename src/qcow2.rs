@@ -281,6 +281,8 @@ struct QcowQueue {
     /// Why the device could not be started
     start_err: RefCell<Option<UblkError>>,
     flush_task: RefCell<Option<TaskHandle>>,
+    /// Tells the flush task to end after the flush it is in
+    flush_stop: Rc<Cell<bool>>,
     /// io tasks still running
     live_tasks: Cell<u16>,
 }
@@ -326,8 +328,9 @@ async fn qcow2_start<T: Qcow2IoOps + 'static>(
     // Flush qcow2 meta with a 50ms delay, matching the old executor's
     // delayed flush task
     let flush_tgt = tgt.clone();
+    let flush_stop = shared.flush_stop.clone();
     let flush_task = libublk::spawn_local(async move {
-        loop {
+        while !flush_stop.get() {
             match libublk::ops::sleep(std::time::Duration::from_millis(50)) {
                 Ok(op) => {
                     if op.await.is_err() {
@@ -336,7 +339,7 @@ async fn qcow2_start<T: Qcow2IoOps + 'static>(
                 }
                 Err(_) => break,
             }
-            if flush_tgt.qdev.need_flush_meta() {
+            if !flush_stop.get() && flush_tgt.qdev.need_flush_meta() {
                 flush_tgt.qdev.flush_meta().await.unwrap();
             }
         }
@@ -390,7 +393,11 @@ async fn qcow2_io_task_exit<T: Qcow2IoOps>(tgt: &Qcow2Tgt<T>, shared: &QcowQueue
     log::info!("qcow2: queue is down");
     let flush_task = shared.flush_task.borrow_mut().take();
     if let Some(task) = flush_task {
-        task.cancel();
+        // Let a flush in flight finish instead of cancelling the task:
+        // flush_meta() clears the dirty state of what it is writing
+        // first, so the final flush below would not write it again.
+        shared.flush_stop.set(true);
+        task.await;
     }
     // The start is over by now: the io tasks only exit once the device
     // was started and stopped, or once their registration failed and the
@@ -475,6 +482,7 @@ pub(crate) fn ublk_add_qcow2(
         start_thread: RefCell::new(None),
         start_err: RefCell::new(None),
         flush_task: RefCell::new(None),
+        flush_stop: Rc::new(Cell::new(false)),
         live_tasks: Cell::new(0),
     });
 
