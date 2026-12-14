@@ -7,19 +7,20 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 `rublk` is a CLI that creates Linux block devices whose IO logic runs in userspace, via the
 kernel `ublk_drv` driver. It is a thin binary on top of the [`libublk`](https://crates.io/crates/libublk)
 crate: `libublk` owns the io_uring/control-device plumbing, `rublk` supplies the per-target IO
-logic (loop, null, zoned, qcow2, compress, vram) and the command-line/daemon layer.
+logic (loop, null, zoned, qcow2, nbd, compress, vram) and the command-line/daemon layer.
 
 Anything touching `UblkCtrl`, `UblkQueue`, `UblkDev`, `BufDesc`, `libublk::sys::*` is
-libublk API — check the installed version's docs (`~/.cargo/registry/src/*/libublk-0.4.6/`)
+libublk API — check the installed version's docs (`~/.cargo/registry/src/*/libublk-0.5.0/`)
 rather than guessing, since this crate tracks libublk closely (see git log: most releases are
 "depend on libublk X" + fixups).
 
 ## Build / test
 
 ```bash
-cargo build                       # default features (= vram)
+cargo build                       # default features (= vram + smol-rt)
 cargo build --features compress   # RocksDB target; compiles bundled RocksDB, slow, needs C++ toolchain + libclang
-cargo build --no-default-features # drops the OpenCL/vram target
+cargo build --no-default-features # drops the OpenCL/vram target and smol-rt
+cargo build --no-default-features --features vram   # queue tasks on libublk's Tokio UblkRuntime instead of smol
 cargo fmt                         # .rustfmt.toml is enforced; several commits exist purely to re-pass `cargo fmt`
 ```
 
@@ -31,7 +32,7 @@ cargo fmt                         # .rustfmt.toml is enforced; several commits e
 ### Tests
 
 Each target has its own test file, `tests/null.rs`, `tests/loop.rs`, `tests/qcow2.rs`,
-`tests/zoned.rs` and `tests/compress.rs` (empty unless built with `--features compress`);
+`tests/nbd.rs`, `tests/zoned.rs` and `tests/compress.rs` (empty unless built with `--features compress`);
 `tests/basic.rs` holds the tests which aren't specific to one target, and
 `tests/common/mod.rs` holds the helpers shared by all of them (no tests). Each file is built as one
 test binary, and its test module is named after it, so `cargo test --test zoned` runs zoned tests only.
@@ -110,15 +111,19 @@ Two queue-handling styles coexist; several targets support both:
 - **Sync**: `UblkQueue::new(...).submit_fetch_commands_unified(...).wait_and_handle_io(closure)`.
   The closure is re-entered per CQE, so target IO completion and new commands are distinguished
   with `UblkIOCtx::is_tgt_io()` (see `__lo_handle_io_cmd_sync`).
-- **Async** (`-a`/`--async-await`, and the only mode for compress/vram/zoned): one `smol`
-  `LocalExecutor` per queue with **one task per tag**, each looping
-  `submit_io_prep_cmd` → handle → `submit_io_commit_cmd`, driven by
-  `wait_and_handle_io_events(...)`. `Err(UblkError::QueueIsDown)` is the normal shutdown path and
-  must not be logged as an error.
+- **Async** (`-a`/`--async-await`, and the only mode for compress/vram/zoned/qcow2/nbd):
+  `crate::Rt::run_io_tasks(dev, qid, |q, tag| async { ... })` runs **one task per tag**, each
+  looping over fetch → handle → commit with libublk's typed ops. `Rt` (`src/main.rs`) is picked at
+  compile time: `smol_rt::SmolRuntime` with the default `smol-rt` feature, else
+  `libublk::UblkRuntime` (Tokio `LocalRuntime`). Targets must not name an executor directly: spawn
+  helper tasks with `libublk::spawn_local`. `Err(UblkError::QueueIsDown)` is the normal shutdown
+  path and must not be logged as an error.
 
 Buffer handling is selected per-device and shows up as `BufDesc`:
 `BufDesc::Slice` (normal copy or user-copy with an empty slice) vs `BufDesc::AutoReg` for
-zero copy (`-z`, `UBLK_F_AUTO_BUF_REG`, currently only loop/null).
+zero copy (`-z`, `UBLK_F_AUTO_BUF_REG`, loop/null/nbd). `--shmem-zc --htlb FILE`
+(`UBLK_F_SHMEM_ZC`, `src/shmem.rs`, loop/null/nbd) serves requests issued from a registered
+hugetlbfs mapping without a copy.
 
 Per-target notes:
 
@@ -131,11 +136,12 @@ Per-target notes:
 - `qcow2.rs` — delegates to the `qcow2-rs` crate; bridges its `Qcow2IoOps` trait to the queue
   through a **thread-local raw `UblkQueue` pointer**, because the trait methods have no place to
   carry queue context. Also drives periodic metadata flush.
+- `nbd.rs` — NBD client: one connection per queue, a send task and a receive task next to the
+  per-tag io tasks, optional `IORING_OP_SEND_ZC` for write payloads (`--send-zc`).
 - `compress.rs` (feature `compress`) — RocksDB-backed device, one key per logical block. RocksDB
-  calls are blocking, so they are offloaded with `smol::unblock()`; completion is signalled back
-  into the queue's io_uring loop through `notifier.rs` (an eventfd whose writes are coalesced by a
-  counter). This target therefore runs a custom `run_uring_tasks` loop instead of
-  `wait_and_handle_io_events`.
+  calls are blocking, so each queue hands them in batches to a dedicated worker thread
+  (`DbWorker`); completion is signalled back into the queue's io_uring loop through `notifier.rs`
+  (an eventfd whose writes are coalesced by a counter), read by a task spawned next to the io tasks.
 - `vram.rs` + `opencl/` (feature `vram`, default) — block device backed by GPU memory buffers via
   OpenCL. No recovery support.
 
@@ -143,7 +149,7 @@ Per-target notes:
 
 These are validated at add time; keep them in sync if you change target capabilities:
 
-- `--zero-copy` only for `loop` and `null`.
+- `--zero-copy` and `--shmem-zc` only for `loop`, `null` and `nbd`.
 - `--mlock` rejected for `compress`/`qcow2`/`zoned`, and rejected together with `--user-copy`
   (deadlock risk).
 - `loop` rejects `--user-copy`; `null` rejects `--unprivileged`; `vram` and ram-backed `zoned`

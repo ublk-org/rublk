@@ -2,12 +2,14 @@
 name = "rublk"
 version = "0.3.0"
 edition = "2021"
+rust-version = "1.88"
 description = "Rust ublk generic targets"
 authors = ["Ming Lei <tom.leiming@gmail.com>"]
 readme = "README.md"
 repository = "https://github.com/ublk-org/rublk"
 license = "GPL-2.0-or-later"
 keywords = ["ublk", "io_uring", "userspace", "block", "storage"]
+exclude = [".github/", ".cargo/", "ci/", "docs/superpowers/", "CLAUDE.md", "*~"]
 publish = true
 
 [badges]
