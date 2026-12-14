@@ -520,12 +520,16 @@ impl ZonedTgt {
         }
 
         let old_cond = zs.cond;
-        if secs == 0 {
-            zs.cond = BLK_ZONE_COND_EMPTY;
-            zs.wp = z.start;
-        } else if secs == (z.capacity as u64) {
+        if secs == (z.capacity as u64) {
             zs.cond = BLK_ZONE_COND_FULL;
             zs.wp = z.start + z.len as u64;
+        } else if old_cond == BLK_ZONE_COND_EXP_OPEN {
+            // Explicitly opened zone is only closed by the host, and it
+            // can be empty too, so just fix its write pointer.
+            zs.wp = z.start + secs;
+        } else if secs == 0 {
+            zs.cond = BLK_ZONE_COND_EMPTY;
+            zs.wp = z.start;
         } else {
             zs.cond = BLK_ZONE_COND_CLOSED;
             zs.wp = z.start + secs;

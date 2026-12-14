@@ -171,6 +171,7 @@ mod zoned {
     const ZONE_COND_NOT_WP: u32 = 0;
     const ZONE_COND_EMPTY: u32 = 1;
     const ZONE_COND_IMP_OPEN: u32 = 2;
+    const ZONE_COND_EXP_OPEN: u32 = 3;
     const ZONE_COND_CLOSED: u32 = 4;
     const ZONE_COND_FULL: u32 = 14;
 
@@ -657,7 +658,6 @@ mod zoned {
 
         const MB: u64 = (1 << 20) >> 9; // sectors
         const ZS: u64 = 4; // MiB
-        const ZONE_COND_EXP_OPEN: u32 = 3;
         const TEST: &str = "zoned_mgmt_limits";
         let limits = ["--max-open-zones", "2", "--max-active-zones", "3"];
         let ctrl = add_zoned_4m_3m(&[&["--size", "32"][..], &limits[..]].concat());
@@ -1256,6 +1256,86 @@ mod zoned {
         let zones = blkzone_report(&ctrl).unwrap();
         assert!(zones[0].cond == ZONE_COND_FULL, "{:?}", zones[0]);
         assert!(zones[1].cond == ZONE_COND_IMP_OPEN, "{:?}", zones[1]);
+
+        drop(expect);
+        run_rublk_del_dev(ctrl, false);
+    }
+
+    /// Explicitly opened zone stays open after one write to it fails, such
+    /// as when the file system of zone files is full, and only its write
+    /// pointer is updated from its zone file.
+    #[test]
+    fn test_ublk_zoned_enospc_exp_open() {
+        if !support_ublk() {
+            return;
+        }
+        if !support_zoned() {
+            return;
+        }
+        if !has_blkzone() {
+            return;
+        }
+
+        const MB: u64 = (1 << 20) >> 9; // sectors
+        const ZS: u64 = 4; // MiB
+        let path_dir = tempfile::TempDir::new().unwrap();
+        let path_str = path_dir.path().to_string_lossy().to_string();
+
+        let mounted = Command::new("mount")
+            .args(["-t", "tmpfs", "-o", "size=8m", "tmpfs", &path_str])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !mounted {
+            println!("SKIP: can't mount tmpfs on {}", path_str);
+            return;
+        }
+        let _tmpfs = Umount(&path_str);
+
+        const TEST: &str = "zoned_enospc_exp_open";
+        let size = (4 * ZS).to_string();
+        // Zone files are preallocated 1MiB at a time, and each 1MiB write is
+        // one io, so the 2nd write of one zone needs new space.
+        let mut cmdline = ["add", "zoned", "--zone-size", "4", "--conv-zones", "0"].to_vec();
+        cmdline.extend(["--pre-alloc-size", "1", "--io-buf-size", "1MiB"]);
+        cmdline.extend(["--size", &size, "--path", &path_str]);
+        let id = run_rublk_add_dev_id(cmdline);
+        // dropped before `_tmpfs`, and created before anything may panic
+        let _del = DelOnPanic(id.to_string());
+        let ctrl = wait_dev_live(id);
+        if blkzone_report(&ctrl).is_none() {
+            run_rublk_del_dev(ctrl, false);
+            return;
+        }
+        let expect = ExpectIoErrors::new(TEST, &ctrl);
+
+        // zone 0 is opened explicitly, then its 2nd write fails after the
+        // file system becomes full
+        assert!(blkzone_mgmt(&ctrl, "open", 0));
+        assert!(dd_write_dev(&ctrl, "/dev/zero", 1, 0, 1));
+        let filler = fill_fs(&path_str);
+        assert!(!dd_write_dev(&ctrl, "/dev/zero", 1, 1, 1));
+
+        let z = blkzone_report(&ctrl).unwrap().remove(0);
+        let len = std::fs::metadata(path_dir.path().join("seq-000000"))
+            .unwrap()
+            .len();
+        assert!(
+            z.cond == ZONE_COND_EXP_OPEN && z.wptr == len >> 9 && z.wptr < ZS * MB,
+            "{:?}, zone file size {}",
+            z,
+            len
+        );
+
+        // after space is freed, the zone is written from its write pointer,
+        // and it stays open until the host closes it
+        std::fs::remove_file(filler).unwrap();
+        assert!(dd_write_dev_kb(&ctrl, "/dev/zero", 4, z.wptr >> 1, 1));
+        let z = blkzone_report(&ctrl).unwrap().remove(0);
+        assert!(z.cond == ZONE_COND_EXP_OPEN, "{:?}", z);
+        assert!(blkzone_mgmt(&ctrl, "close", 0));
+        let z = blkzone_report(&ctrl).unwrap().remove(0);
+        assert!(z.cond == ZONE_COND_CLOSED, "{:?}", z);
 
         drop(expect);
         run_rublk_del_dev(ctrl, false);
