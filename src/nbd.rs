@@ -604,6 +604,31 @@ async fn nbd_send_task(nq: &NbdQueue) {
 /// the whole batch has a fixed serial position in the stream and costs
 /// one op -- ioutgt's gather-send shape.
 async fn send_batch_gather(nq: &NbdQueue, batch: &[SendItem]) -> bool {
+    // One sendmsg takes at most UIO_MAXIOV iovecs and returns its byte
+    // count as an i32: split a big batch (-d above 512) into pieces that
+    // fit, sent in order.
+    const MAX_IOVS: usize = 1024;
+    const MAX_BYTES: usize = 1 << 30;
+    let mut start = 0;
+    let (mut iovs, mut bytes) = (0, 0);
+    for (i, item) in batch.iter().enumerate() {
+        let item_iovs = 1 + item.payload.is_some() as usize;
+        let item_bytes = NBD_REQUEST_LEN + item.payload.map_or(0, |(_, len)| len as usize);
+        if i > start && (iovs + item_iovs > MAX_IOVS || bytes + item_bytes > MAX_BYTES) {
+            if send_gather(nq, &batch[start..i]).await {
+                return true;
+            }
+            start = i;
+            (iovs, bytes) = (0, 0);
+        }
+        iovs += item_iovs;
+        bytes += item_bytes;
+    }
+    send_gather(nq, &batch[start..]).await
+}
+
+/// One SENDMSG for `batch`, which fits the limits of a single call.
+async fn send_gather(nq: &NbdQueue, batch: &[SendItem]) -> bool {
     let mut iovs: Vec<libc::iovec> = Vec::with_capacity(batch.len() * 2);
     let mut expected: usize = 0;
     let mut payload_bytes: usize = 0;
