@@ -1064,7 +1064,8 @@ pub(crate) fn ublk_add_nbd(
         Some(ref o) => NbdJson {
             host: o.host.clone(),
             port: o.port,
-            unix: o.unix.clone(),
+            // the daemon runs in "/": keep a relative path usable
+            unix: o.unix.clone().map(|p| o.gen_arg.build_abs_path(p)),
             export: o.export.clone(),
             send_zc: o.send_zc,
         },
