@@ -823,9 +823,9 @@ dependencies = [
 
 [[package]]
 name = "io-uring"
-version = "0.7.12"
+version = "0.7.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d09b98f7eace8982db770e4408e7470b028ce513ac28fecdc6bf4c30fe92b62"
+checksum = "878c26bc5e45fe089ce2ca25689260c152a87ce1d7de2ca86101efeea6973932"
 dependencies = [
  "bindgen 0.69.5",
  "bitflags 2.13.2",
@@ -908,16 +908,16 @@ dependencies = [
 
 [[package]]
 name = "libublk"
-version = "0.5.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5bc034d2a4a6f35e957b40ac218969f9611ec0591fe8233d406638311a58173d"
+checksum = "49a63ee34f33529b18fc65fec8c7fa1e19f6c2fc7450d4a35f99b5266839fc00"
 dependencies = [
  "async-lock",
  "bitflags 2.13.2",
  "bitmaps",
  "derive_setters",
  "futures-timer",
- "io-uring 0.7.12",
+ "io-uring 0.7.16",
  "libc",
  "libublk-rs-sys",
  "log",
@@ -1293,7 +1293,7 @@ dependencies = [
  "daemonize",
  "env_logger",
  "ilog",
- "io-uring 0.7.12",
+ "io-uring 0.7.16",
  "libc",
  "libublk",
  "log",

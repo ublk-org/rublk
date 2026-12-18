@@ -10,7 +10,7 @@ crate: `libublk` owns the io_uring/control-device plumbing, `rublk` supplies the
 logic (loop, null, zoned, qcow2, nbd, compress, vram) and the command-line/daemon layer.
 
 Anything touching `UblkCtrl`, `UblkQueue`, `UblkDev`, `BufDesc`, `libublk::sys::*` is
-libublk API — check the installed version's docs (`~/.cargo/registry/src/*/libublk-0.5.0/`)
+libublk API — check the installed version's docs (`~/.cargo/registry/src/*/libublk-0.5.1/`)
 rather than guessing, since this crate tracks libublk closely (see git log: most releases are
 "depend on libublk X" + fixups).
 

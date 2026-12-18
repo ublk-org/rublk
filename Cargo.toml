@@ -19,7 +19,7 @@ maintenance = { status = "actively-developed" }
 
 [dependencies]
 qcow2-rs = "0.1"
-libublk = "0.5"
+libublk = "0.5.1"
 clap = { version = "4.3", features = ["derive"] }
 clap_derive = "4.3"
 libc = "0.2"
@@ -31,7 +31,7 @@ log = {version = "0.4", features = ["release_max_level_off"]}
 env_logger = "0.9"
 daemonize = "0.5"
 nix = { version = "0.30", features = ["mman", "ioctl", "event"] }
-io-uring = "0.7.12"
+io-uring = "0.7.16"
 ilog = "1.0.1"
 tokio = { version = "1", features = ["sync"] }
 async-trait = "0.1"
